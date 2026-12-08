@@ -34,6 +34,8 @@ class HistoricoConfiguracaoDabb(Base):
     tipo_evento: Mapped[str | None] = mapped_column(String(50), index=True)
     valor_mensal_anterior: Mapped[Numeric | None] = mapped_column(Numeric(12, 2), nullable=True)
     valor_mensal_novo: Mapped[Numeric | None] = mapped_column(Numeric(12, 2), nullable=True)
+    # Primeiro mês (AAAA-MM) com o valor novo; nulo em registros antigos = mês em que foi salvo.
+    vigencia: Mapped[str | None] = mapped_column(String(7), nullable=True)
     taxa_anterior: Mapped[Numeric | None] = mapped_column(Numeric(12, 2), nullable=True)
     taxa_nova: Mapped[Numeric | None] = mapped_column(Numeric(12, 2), nullable=True)
     aplicar_reajuste_todos: Mapped[bool | None] = mapped_column(Boolean, default=False)

@@ -33,8 +33,10 @@ export default function RemessaDabb() {
   const [filtroHabilitadosDabb, setFiltroHabilitadosDabb] = useState(false);
   const [filtroAtrasoDabb, setFiltroAtrasoDabb] = useState(false);
   const [configDabb, setConfigDabb] = useState({ valor_mensal_padrao: '35,00', taxa_bancaria_bimestral: '1,00', ultimo_sequencial: '0' });
-  const [aplicarReajusteTodos, setAplicarReajusteTodos] = useState(false);
-  const [somenteHabilitadosReajuste, setSomenteHabilitadosReajuste] = useState(true);
+  const [mensalidadeAtual, setMensalidadeAtual] = useState(null);
+  const [vigenciaReajuste, setVigenciaReajuste] = useState('');
+  const [reajusteAgendado, setReajusteAgendado] = useState(null);
+  const [associadosValorProprio, setAssociadosValorProprio] = useState([]);
   const [historicoDabbConfig, setHistoricoDabbConfig] = useState([]);
   const [origemPreviaDabb, setOrigemPreviaDabb] = useState('aberto');
   const [remessasDabb, setRemessasDabb] = useState([]);
@@ -77,17 +79,28 @@ export default function RemessaDabb() {
     }
   };
 
-  useEffect(() => {
+  const carregarConfiguracoesDabb = () => Promise.all([
     api.get('/configuracoes/dabb')
-      .then((r) => setConfigDabb({
-        valor_mensal_padrao: formatMoedaBR(r.data?.valor_mensal_padrao ?? 35),
-        taxa_bancaria_bimestral: formatMoedaBR(r.data?.taxa_bancaria_bimestral ?? 1),
-        ultimo_sequencial: String(r.data?.ultimo_sequencial ?? '0'),
-      }))
-      .catch(() => {});
+      .then((r) => {
+        const valor = Number(r.data?.valor_mensal_padrao ?? 35);
+        setMensalidadeAtual(valor);
+        setReajusteAgendado(r.data?.reajuste_agendado || null);
+        setAssociadosValorProprio(Array.isArray(r.data?.associados_valor_proprio) ? r.data.associados_valor_proprio : []);
+        setVigenciaReajuste('');
+        setConfigDabb({
+          valor_mensal_padrao: formatMoedaBR(valor),
+          taxa_bancaria_bimestral: formatMoedaBR(r.data?.taxa_bancaria_bimestral ?? 1),
+          ultimo_sequencial: String(r.data?.ultimo_sequencial ?? '0'),
+        });
+      })
+      .catch(() => {}),
     api.get('/configuracoes/dabb/historico')
       .then((r) => setHistoricoDabbConfig(Array.isArray(r.data) ? r.data : []))
-      .catch(() => {});
+      .catch(() => {}),
+  ]);
+
+  useEffect(() => {
+    carregarConfiguracoesDabb();
   }, []);
 
   useEffect(() => {
@@ -361,31 +374,58 @@ export default function RemessaDabb() {
     }
   };
 
+  const novoValorMensalidade = parseMoedaBR(configDabb.valor_mensal_padrao);
+  const mudouMensalidade = mensalidadeAtual !== null && Math.abs(novoValorMensalidade - mensalidadeAtual) >= 0.01;
+
   const salvarConfiguracoesDabb = async () => {
+    if (mudouMensalidade) {
+      if (!vigenciaReajuste) {
+        toast.error('Informe a partir de qual mês vale a nova mensalidade.');
+        return;
+      }
+      const avisoProprio = associadosValorProprio.length > 0
+        ? `\n\nATENÇÃO: ${associadosValorProprio.map((a) => `${a.nome} (${formatCurrency(a.valor)})`).join(', ')} tem valor próprio e NÃO muda com este reajuste.`
+        : '';
+      const avisoAgendado = reajusteAgendado ? '\n\nO reajuste já agendado será substituído por este.' : '';
+      if (!window.confirm(
+        `Confirma o reajuste?\n\nAté o mês anterior: ${formatCurrency(mensalidadeAtual)}\nA partir de ${formatMesReferencia(vigenciaReajuste)}: ${formatCurrency(novoValorMensalidade)}${avisoAgendado}${avisoProprio}`
+      )) return;
+    }
     try {
       await api.put('/configuracoes/dabb', {
-        valor_mensal_padrao: parseMoedaBR(configDabb.valor_mensal_padrao),
+        valor_mensal_padrao: novoValorMensalidade,
         taxa_bancaria_bimestral: parseMoedaBR(configDabb.taxa_bancaria_bimestral),
-        ultimo_sequencial: Number(configDabb.ultimo_sequencial || 0),
-        aplicar_reajuste_todos: aplicarReajusteTodos,
-        somente_habilitados_dabb: somenteHabilitadosReajuste,
+        vigencia: mudouMensalidade ? vigenciaReajuste : null,
       });
-      const hist = await api.get('/configuracoes/dabb/historico');
-      setHistoricoDabbConfig(Array.isArray(hist.data) ? hist.data : []);
+      await carregarConfiguracoesDabb();
       await carregarArquivosRemessa();
-      toast.success(aplicarReajusteTodos ? 'Configuracao salva e reajuste aplicado.' : 'Configuracao DABB salva.');
+      toast.success(mudouMensalidade
+        ? `Nova mensalidade de ${formatCurrency(novoValorMensalidade)} a partir de ${formatMesReferencia(vigenciaReajuste)}.`
+        : 'Configuracao DABB salva.');
       if (previaDabb) await carregarPreviaDabb();
     } catch (err) {
       toast.error(getApiErrorMessage(err, 'Erro ao salvar configuracao DABB'));
     }
   };
 
+  const cancelarReajusteAgendado = async () => {
+    if (!window.confirm('Cancelar o reajuste agendado? A mensalidade atual continua valendo.')) return;
+    try {
+      await api.delete('/configuracoes/dabb/reajuste-agendado');
+      await carregarConfiguracoesDabb();
+      toast.success('Reajuste agendado cancelado.');
+      if (previaDabb) await carregarPreviaDabb();
+    } catch (err) {
+      toast.error(getApiErrorMessage(err, 'Erro ao cancelar o reajuste'));
+    }
+  };
+
   const limparHistoricoDabbConfig = async () => {
-    if (!window.confirm('Deseja realmente limpar todo o historico de reajustes DABB?')) return;
+    if (!window.confirm('Limpar o histórico? Os reajustes de valor são mantidos, porque definem a mensalidade de cada mês.')) return;
     try {
       setLoading((prev) => ({ ...prev, limpar_historico_dabb: true }));
       await api.delete('/configuracoes/dabb/historico');
-      setHistoricoDabbConfig([]);
+      await carregarConfiguracoesDabb();
       toast.success('Historico de reajustes DABB limpo.');
     } catch (err) {
       toast.error(getApiErrorMessage(err, 'Erro ao limpar historico DABB'));
@@ -525,8 +565,31 @@ export default function RemessaDabb() {
                   />
                 </div>
                 <div style={{ fontSize: 12, color: '#64748b', marginTop: 8 }}>
-                  Usado como valor padrao da mensalidade mensal do DABB.
+                  Vale para todos os associados, menos os que têm valor próprio.
                 </div>
+                {mudouMensalidade && (
+                  <div className="form-group" style={{ margin: '10px 0 0' }}>
+                    <label>Nova mensalidade vale a partir de</label>
+                    <input
+                      className="search-input"
+                      type="month"
+                      min="2026-01"
+                      value={vigenciaReajuste}
+                      onChange={(e) => setVigenciaReajuste(e.target.value)}
+                    />
+                    <small style={{ display: 'block', color: '#64748b', marginTop: 4 }}>
+                      Os meses anteriores continuam em {formatCurrency(mensalidadeAtual)}, mesmo se pagos depois.
+                    </small>
+                  </div>
+                )}
+                {reajusteAgendado && (
+                  <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: '#ecfdf5', border: '1px solid #6ee7b7', fontSize: 13, color: '#065f46' }}>
+                    <strong>Reajuste agendado:</strong> {formatCurrency(reajusteAgendado.valor)} a partir de {formatMesReferencia(reajusteAgendado.vigencia)}.{' '}
+                    <button type="button" className="btn btn-outline btn-sm" style={{ marginTop: 6 }} onClick={cancelarReajusteAgendado}>
+                      Cancelar reajuste
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div style={{ border: '1px solid #fde68a', borderRadius: 8, padding: 14, background: '#fffbeb' }}>
@@ -583,16 +646,6 @@ export default function RemessaDabb() {
                 <input type="checkbox" checked={incluirAtrasadosDabb} onChange={(e) => setIncluirAtrasadosDabb(e.target.checked)} />
                 Incluir mensalidades em atraso
               </label>
-              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#4a5568' }}>
-                <input type="checkbox" checked={aplicarReajusteTodos} onChange={(e) => setAplicarReajusteTodos(e.target.checked)} />
-                Aplicar novo valor da mensalidade para todos os associados
-              </label>
-              {aplicarReajusteTodos && (
-                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, color: '#4a5568' }}>
-                  <input type="checkbox" checked={somenteHabilitadosReajuste} onChange={(e) => setSomenteHabilitadosReajuste(e.target.checked)} />
-                  Reajustar somente associados habilitados no DABB
-                </label>
-              )}
             </div>
           </div>
 
@@ -679,14 +732,14 @@ export default function RemessaDabb() {
                   <th>Evento</th>
                   <th>Mensalidade</th>
                   <th>Taxa</th>
-                  <th>Qtd. afetados</th>
+                  <th>Vale a partir de</th>
                 </tr>
               </thead>
               <tbody>
                 {historicoDabbConfig.map((item) => (
                   <tr key={item.id}>
                     <td>{item.created_at ? new Date(item.created_at).toLocaleString('pt-BR') : '-'}</td>
-                    <td>{item.tipo_evento === 'reajuste_dabb' ? 'Reajuste em lote' : 'Configuracao'}</td>
+                    <td>{{ reajuste_dabb: 'Reajuste', reajuste_cancelado: 'Reajuste cancelado' }[item.tipo_evento] || 'Configuracao'}</td>
                     <td>
                       {item.valor_mensal_anterior != null || item.valor_mensal_novo != null
                         ? `${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(item.valor_mensal_anterior || 0)} -> ${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(item.valor_mensal_novo || 0)}`
@@ -697,7 +750,7 @@ export default function RemessaDabb() {
                         ? `${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(item.taxa_anterior || 0)} -> ${new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(item.taxa_nova || 0)}`
                         : '-'}
                     </td>
-                    <td>{item.quantidade_membros_afetados || 0}</td>
+                    <td>{item.valor_mensal_anterior !== item.valor_mensal_novo ? formatMesReferencia(item.vigencia) : '-'}</td>
                   </tr>
                 ))}
               </tbody>

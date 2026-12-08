@@ -1456,7 +1456,7 @@ export default function Pagamentos() {
 
                     <div style={{ fontSize: 13, color: '#4a5568', marginBottom: 10, display: 'flex', gap: 16, flexWrap: 'wrap' }}>
                       <span><b>Telefone/Contato:</b> {dev.telefone || 'Não informado'}</span>
-                      <span><b>Valor da Mensalidade:</b> R$ {(dev.valor_mensalidade || 0).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}</span>
+                      <span><b>Cálculo:</b> {dev.detalhe_valores}</span>
                       <span>
                         <b>Quantidade de Meses:</b>{' '}
                         <span style={{ background: '#feebc8', color: '#c05621', padding: '2px 10px', borderRadius: 12, fontWeight: 700, fontSize: 12 }}>

@@ -338,6 +338,7 @@ def _ensure_financeiro_columns_and_seed_contas():
             "observacoes TEXT, "
             "created_at TIMESTAMP)"
         ))
+        _ensure_column("historico_configuracao_dabb", "vigencia", "VARCHAR(7)")
         _ensure_column("membros", "codigo_barras_dabb", "VARCHAR(50)")
         _ensure_column("membros", "dabb_habilitado", "BOOLEAN")
         _ensure_column("membros", "dabb_valor_mensalidade", "NUMERIC(12,2)")
@@ -547,36 +548,58 @@ def _get_dabb_taxa_bimestral(db: Session) -> float:
     return round(float(_get_config(db, "dabb_taxa_bimestral", str(DABB_TAXA_BIMESTRAL)) or DABB_TAXA_BIMESTRAL), 2)
 
 
-def _get_dabb_valor_mensal_padrao(db: Session) -> float:
-    return round(float(_get_config(db, "dabb_valor_mensal_padrao", str(DABB_VALOR_MENSAL_PADRAO)) or DABB_VALOR_MENSAL_PADRAO), 2)
+MES_INICIO_VALOR_CONFIGURAVEL = "2026-01"  # antes disso a mensalidade era R$ 33,00
+REAJUSTE_CANCELADO = "reajuste_cancelado"
 
 
-def _get_dabb_valor_mensal_padrao_para_mes(db: Session, mes_referencia: Optional[str] = None) -> float:
-    """Retorna o valor padrão da mensalidade para a competência informada (YYYY-MM), respeitando o histórico e vigência dos reajustes."""
-    if not mes_referencia:
-        return _get_dabb_valor_mensal_padrao(db)
+def _vigencia_reajuste(reajuste: models.HistoricoConfiguracaoDabb) -> str:
+    return reajuste.vigencia or reajuste.created_at.strftime("%Y-%m")
 
-    mes_norm = str(mes_referencia).strip()[:7]
-    if mes_norm < "2026-01":
-        return 33.00
 
-    # Cada reajuste vale a partir do mês em que foi salvo. Para uma competência
-    # anterior a um reajuste vale o "valor anterior" do primeiro reajuste feito
-    # depois dela (suporta vários reajustes ao longo do tempo).
-    reajustes = db.query(models.HistoricoConfiguracaoDabb).filter(
+def _reajustes_mensalidade(db: Session) -> list[models.HistoricoConfiguracaoDabb]:
+    """Mudanças de valor da mensalidade em vigor ou agendadas, na ordem em que foram salvas."""
+    itens = db.query(models.HistoricoConfiguracaoDabb).filter(
         models.HistoricoConfiguracaoDabb.valor_mensal_novo.isnot(None),
         models.HistoricoConfiguracaoDabb.valor_mensal_anterior.isnot(None),
         models.HistoricoConfiguracaoDabb.created_at.isnot(None),
     ).order_by(models.HistoricoConfiguracaoDabb.created_at.asc()).all()
+    return [
+        r for r in itens
+        if r.tipo_evento != REAJUSTE_CANCELADO
+        # valores iguais: só mudou a taxa bancária
+        and round(float(r.valor_mensal_anterior), 2) != round(float(r.valor_mensal_novo), 2)
+    ]
 
-    for reajuste in reajustes:
-        if round(float(reajuste.valor_mensal_anterior), 2) == round(float(reajuste.valor_mensal_novo), 2):
-            continue  # só mudou a taxa bancária
-        if mes_norm < reajuste.created_at.strftime("%Y-%m"):
-            return round(float(reajuste.valor_mensal_anterior), 2)
 
-    return _get_dabb_valor_mensal_padrao(db)
+def _reajustes_agendados(db: Session) -> list[models.HistoricoConfiguracaoDabb]:
+    mes_atual = date.today().strftime("%Y-%m")
+    return [r for r in _reajustes_mensalidade(db) if _vigencia_reajuste(r) > mes_atual]
 
+
+def _get_dabb_valor_mensal_padrao(db: Session) -> float:
+    """Valor da mensalidade em vigor hoje."""
+    return _get_dabb_valor_mensal_padrao_para_mes(db, date.today().strftime("%Y-%m"))
+
+
+def _get_dabb_valor_mensal_padrao_para_mes(db: Session, mes_referencia: Optional[str] = None) -> float:
+    """Valor da mensalidade na competência (AAAA-MM), respeitando a vigência dos reajustes."""
+    if not mes_referencia:
+        return _get_dabb_valor_mensal_padrao(db)
+
+    mes_norm = str(mes_referencia).strip()[:7]
+    if mes_norm < MES_INICIO_VALOR_CONFIGURAVEL:
+        return 33.00
+
+    reajustes = _reajustes_mensalidade(db)
+    # O último salvo prevalece (permite corrigir um valor digitado errado).
+    for reajuste in reversed(reajustes):
+        if _vigencia_reajuste(reajuste) <= mes_norm:
+            return round(float(reajuste.valor_mensal_novo), 2)
+    if reajustes:
+        return round(float(reajustes[0].valor_mensal_anterior), 2)
+
+    padrao = str(DABB_VALOR_MENSAL_PADRAO)
+    return round(float(_get_config(db, "dabb_valor_mensal_padrao", padrao) or padrao), 2)
 
 
 def _registrar_historico_configuracao_dabb(
@@ -587,9 +610,7 @@ def _registrar_historico_configuracao_dabb(
     valor_mensal_novo: Optional[float],
     taxa_anterior: Optional[float],
     taxa_nova: Optional[float],
-    aplicar_reajuste_todos: bool,
-    somente_habilitados_dabb: bool,
-    quantidade_membros_afetados: int,
+    vigencia: Optional[str] = None,
     observacoes: Optional[str] = None,
 ):
     db.add(models.HistoricoConfiguracaoDabb(
@@ -600,9 +621,7 @@ def _registrar_historico_configuracao_dabb(
         valor_mensal_novo=valor_mensal_novo,
         taxa_anterior=taxa_anterior,
         taxa_nova=taxa_nova,
-        aplicar_reajuste_todos=aplicar_reajuste_todos,
-        somente_habilitados_dabb=somente_habilitados_dabb,
-        quantidade_membros_afetados=quantidade_membros_afetados,
+        vigencia=vigencia,
         observacoes=observacoes,
         created_at=datetime.utcnow(),
     ))
@@ -1728,9 +1747,21 @@ def delete_membro(membro_id: str, db: Session = Depends(get_db), current_user=De
 
 @app.get("/api/configuracoes/dabb")
 def obter_configuracoes_dabb(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    agendados = _reajustes_agendados(db)
+    com_valor_proprio = db.query(models.Membro).filter(
+        models.Membro.status == "ativo", models.Membro.dabb_valor_mensalidade > 0
+    ).order_by(models.Membro.nome_completo).all()
     return {
         "valor_mensal_padrao": _get_dabb_valor_mensal_padrao(db),
         "taxa_bancaria_bimestral": _get_dabb_taxa_bimestral(db),
+        "reajuste_agendado": {
+            "valor": float(agendados[-1].valor_mensal_novo),
+            "vigencia": _vigencia_reajuste(agendados[-1]),
+        } if agendados else None,
+        # O valor próprio não acompanha o reajuste geral.
+        "associados_valor_proprio": [
+            {"nome": x.nome_completo, "valor": float(x.dabb_valor_mensalidade)} for x in com_valor_proprio
+        ],
     }
 
 
@@ -1751,6 +1782,7 @@ def obter_historico_configuracoes_dabb(
             "tipo_evento": item.tipo_evento,
             "valor_mensal_anterior": float(item.valor_mensal_anterior) if item.valor_mensal_anterior is not None else None,
             "valor_mensal_novo": float(item.valor_mensal_novo) if item.valor_mensal_novo is not None else None,
+            "vigencia": item.vigencia or (item.created_at.strftime("%Y-%m") if item.created_at else None),
             "taxa_anterior": float(item.taxa_anterior) if item.taxa_anterior is not None else None,
             "taxa_nova": float(item.taxa_nova) if item.taxa_nova is not None else None,
             "aplicar_reajuste_todos": bool(item.aplicar_reajuste_todos),
@@ -1768,36 +1800,55 @@ def limpar_historico_configuracoes_dabb(
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
-    db.query(models.HistoricoConfiguracaoDabb).delete(synchronize_session=False)
+    """Limpa só o que não define valor: apagar um reajuste faria os meses antigos
+    passarem a valer a mensalidade nova."""
+    manter = {r.id for r in _reajustes_mensalidade(db)}
+    removidos = 0
+    for item in db.query(models.HistoricoConfiguracaoDabb).all():
+        if item.id not in manter:
+            db.delete(item)
+            removidos += 1
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "removidos": removidos, "mantidos": len(manter)}
+
+
+def _cancelar_reajustes_agendados(db: Session) -> int:
+    agendados = _reajustes_agendados(db)
+    for reajuste in agendados:
+        reajuste.tipo_evento = REAJUSTE_CANCELADO
+    db.flush()
+    return len(agendados)
+
+
+@app.delete("/api/configuracoes/dabb/reajuste-agendado")
+def cancelar_reajuste_agendado(db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    if not _cancelar_reajustes_agendados(db):
+        raise HTTPException(status_code=404, detail="Não há reajuste agendado")
+    db.commit()
+    return {"ok": True, "valor_mensal_padrao": _get_dabb_valor_mensal_padrao(db)}
 
 
 @app.put("/api/configuracoes/dabb")
 def atualizar_configuracoes_dabb(payload: dict = Body(...), db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """Altera taxa bancária e mensalidade. O novo valor da mensalidade só vale a
+    partir de `vigencia` (AAAA-MM); os meses anteriores ficam com o valor antigo."""
     valor_mensal_padrao = payload.get("valor_mensal_padrao")
     taxa_bancaria_bimestral = payload.get("taxa_bancaria_bimestral")
-    aplicar_reajuste_todos = bool(payload.get("aplicar_reajuste_todos"))
-    somente_habilitados_dabb = bool(payload.get("somente_habilitados_dabb"))
     valor_anterior = _get_dabb_valor_mensal_padrao(db)
     taxa_anterior = _get_dabb_taxa_bimestral(db)
-    quantidade_membros_afetados = 0
+    valor_novo = valor_anterior
+    vigencia = None
 
     if valor_mensal_padrao is not None:
-        valor_mensal_padrao = round(float(valor_mensal_padrao), 2)
-        if valor_mensal_padrao <= 0:
+        valor_novo = round(float(valor_mensal_padrao), 2)
+        if valor_novo <= 0:
             raise HTTPException(status_code=400, detail="valor_mensal_padrao deve ser maior que zero")
-        _set_config(db, "dabb_valor_mensal_padrao", f"{valor_mensal_padrao:.2f}")
-
-        if aplicar_reajuste_todos:
-            q = db.query(models.Membro).filter(models.Membro.status == "ativo")
-            if somente_habilitados_dabb:
-                q = q.filter(models.Membro.dabb_habilitado != False)
-            membros = q.all()
-            quantidade_membros_afetados = len(membros)
-            for membro in membros:
-                membro.valor_mensalidade = valor_mensal_padrao
-                membro.updated_at = datetime.utcnow()
+        if valor_novo != valor_anterior:
+            vigencia = str(payload.get("vigencia") or "").strip()
+            if not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", vigencia):
+                raise HTTPException(status_code=400, detail="Informe a partir de qual mês vale a nova mensalidade.")
+            if vigencia < MES_INICIO_VALOR_CONFIGURAVEL:
+                raise HTTPException(status_code=400, detail="A nova mensalidade não pode começar antes de janeiro de 2026.")
 
     if taxa_bancaria_bimestral is not None:
         taxa_bancaria_bimestral = round(float(taxa_bancaria_bimestral), 2)
@@ -1805,35 +1856,30 @@ def atualizar_configuracoes_dabb(payload: dict = Body(...), db: Session = Depend
             raise HTTPException(status_code=400, detail="taxa_bancaria_bimestral não pode ser negativa")
         _set_config(db, "dabb_taxa_bimestral", f"{taxa_bancaria_bimestral:.2f}")
 
-    valor_novo = _get_dabb_valor_mensal_padrao(db)
-    taxa_nova = _get_dabb_taxa_bimestral(db)
+    if vigencia:
+        # Um agendamento novo substitui o que ainda não começou.
+        _cancelar_reajustes_agendados(db)
 
-    if (
-        valor_novo != valor_anterior
-        or taxa_nova != taxa_anterior
-        or aplicar_reajuste_todos
-    ):
+    taxa_nova = _get_dabb_taxa_bimestral(db)
+    if vigencia or taxa_nova != taxa_anterior:
         _registrar_historico_configuracao_dabb(
             db=db,
             current_user=current_user,
-            tipo_evento="reajuste_dabb" if aplicar_reajuste_todos else "configuracao_dabb",
+            tipo_evento="reajuste_dabb" if vigencia else "configuracao_dabb",
             valor_mensal_anterior=valor_anterior,
             valor_mensal_novo=valor_novo,
             taxa_anterior=taxa_anterior,
             taxa_nova=taxa_nova,
-            aplicar_reajuste_todos=aplicar_reajuste_todos,
-            somente_habilitados_dabb=somente_habilitados_dabb,
-            quantidade_membros_afetados=quantidade_membros_afetados,
+            vigencia=vigencia,
             observacoes="Atualização de configuração DABB",
         )
 
     db.commit()
     return {
         "ok": True,
-        "valor_mensal_padrao": valor_novo,
+        "valor_mensal_padrao": _get_dabb_valor_mensal_padrao(db),
         "taxa_bancaria_bimestral": taxa_nova,
-        "reajuste_aplicado": aplicar_reajuste_todos,
-        "quantidade_membros_afetados": quantidade_membros_afetados,
+        "vigencia": vigencia,
     }
 
 
@@ -2088,17 +2134,13 @@ def _somente_digitos_ou_none(valor: Optional[str]) -> Optional[str]:
     return digits or None
 
 
-def _valor_mensalidade_dabb_membro(db: Session, membro: models.Membro) -> float:
-    if membro.dabb_valor_mensalidade is not None:
-        valor_personalizado = round(float(membro.dabb_valor_mensalidade or 0), 2)
-        if valor_personalizado > 0:
-            return valor_personalizado
-
-    valor_cadastro = round(float(membro.valor_mensalidade or 0), 2)
-    if valor_cadastro > 0:
-        return valor_cadastro
-
-    return _get_dabb_valor_mensal_padrao(db)
+def _valor_mensalidade_dabb_membro(
+    db: Session, membro: models.Membro, mes_referencia: Optional[str] = None
+) -> float:
+    """Mensalidade do associado no mês (sem mês, a de hoje): valor próprio do débito
+    automático, se houver; senão o valor geral. `Membro.valor_mensalidade` não entra:
+    não tem vigência e ficaria com o valor antigo depois de um reajuste."""
+    return _mensalidades_dabb_por_competencia(db, membro, [mes_referencia or date.today().strftime("%Y-%m")])[0]
 
 
 def _gerar_numero_documento_dabb(data_debito: date, sequencial_arquivo: int, sequencial_item: int) -> str:
@@ -2219,7 +2261,7 @@ def _garantir_pagamento_pendente(db: Session, membro: models.Membro, mes_referen
         models.Pagamento.membro_id == membro.id,
         models.Pagamento.mes_referencia == mes_referencia
     ).order_by(models.Pagamento.updated_at.desc(), models.Pagamento.created_at.desc()).first()
-    valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+    valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, mes_referencia)
     if pagamento:
         if _status_pagamento_pendente_ou_atrasado(pagamento.status_pagamento):
             pagamento.valor_pago = valor_mensalidade
@@ -2355,7 +2397,7 @@ def _registrar_remessa_dabb(
         if membro.dabb_habilitado is False:
             continue
 
-        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, mes_fim_bimestre)
         if valor_mensalidade <= 0:
             continue
 
@@ -2482,7 +2524,7 @@ def _preview_remessa_dabb(
         if membro.dabb_habilitado is False:
             continue
 
-        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, mes_fim_bimestre)
         if valor_mensalidade <= 0:
             continue
 
@@ -2550,7 +2592,7 @@ def _preview_remessa_dabb_salva(db: Session, remessa: models.DabbRemessa, recalc
 
         total_competencias += len(competencias)
         if recalcular and membro:
-            valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+            valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, remessa.mes_fim)
             valor_competencias = round(sum(_mensalidades_dabb_por_competencia(db, membro, competencias)), 2)
             taxa_bancaria = _get_dabb_taxa_bimestral(db)
             valor_total = round(valor_competencias + taxa_bancaria, 2)
@@ -3383,7 +3425,7 @@ def reparar_pagamentos_multimes_existentes(
             continue
 
         valor_total = round(float(p.valor_pago or 0), 2)
-        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+        valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, p.mes_referencia)
         qtd_meses = _quantidade_meses_cobertos_pelo_valor(valor_total, valor_mensalidade)
 
         if qtd_meses <= 1:
@@ -3564,7 +3606,7 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         raise HTTPException(status_code=404, detail="Membro não encontrado")
 
     valor_pago = round(float(req.valor_pago or 0), 2)
-    valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
+    valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro, req.mes_referencia)
 
     # Meses selecionados explicitamente pelo usuário têm prioridade sobre o
     # cálculo automático (que apenas estima a quantidade a partir do valor).
@@ -7320,7 +7362,7 @@ def _snapshot_dabb_da_conciliacao(
     taxa_snapshot = _extrair_float_dabb_das_observacoes(conciliacao.observacoes, "taxa_bancaria_snapshot")
 
     if mensalidade_snapshot is None:
-        mensalidade_snapshot = round(_valor_mensalidade_dabb_membro(db, membro), 2)
+        mensalidade_snapshot = _valor_mensalidade_dabb_membro(db, membro, conciliacao.mes_referencia)
     if taxa_snapshot is None:
         taxa_snapshot = round(_get_dabb_taxa_bimestral(db), 2)
 
@@ -7694,7 +7736,7 @@ def _baixar_pagamento_mensalidade_por_conciliacao(
 
     if not competencias:
         quantidade_meses = _quantidade_meses_cobertos_pelo_valor(
-            valor_extrato, _valor_mensalidade_dabb_membro(db, membro)
+            valor_extrato, _valor_mensalidade_dabb_membro(db, membro, mes_ref)
         )
         if quantidade_meses <= 1 and mes_ref not in pagas:
             competencias = [mes_ref]
@@ -9469,7 +9511,9 @@ def _exportar_pagamentos_anual(db: Session, ano_ref: int):
     total_geral_pendente = 0.0
 
     for idx, m in enumerate(membros, start=first_data_row):
-        val_mens = _valor_mensalidade_dabb_membro(db, m)
+        mensalidades_ano = _mensalidades_dabb_por_competencia(db, m, [f"{ano_ref}-{n:02d}" for n in range(1, 13)])
+        # Havendo reajuste no ano, a coluna mostra o valor de hoje (ou o de dezembro, em ano passado).
+        val_mens = mensalidades_ano[date.today().month - 1 if ano_ref == date.today().year else 11]
         
         ws.cell(row=idx, column=1, value=m.matricula or "")
         ws.cell(row=idx, column=2, value=m.nome_completo or "")
@@ -9514,7 +9558,7 @@ def _exportar_pagamentos_anual(db: Session, ano_ref: int):
                 cell.alignment = Alignment(horizontal="center")
                 cell.fill = gray_fill
             else:
-                val_pend = val_mens
+                val_pend = mensalidades_ano[m_num - 1]
                 cell = ws.cell(row=idx, column=col_idx, value=0.0)
                 cell.number_format = 'R$ #,##0.00'
                 cell.fill = red_fill
@@ -9751,9 +9795,14 @@ def exportar_devedores(
         if not competencias:
             continue
         
-        valor_mensalidade = _valor_mensalidade_dabb_membro(db, m)
+        valor_mensalidade = _valor_mensalidade_dabb_membro(db, m, mes_ref)
         quantidade_meses = len(competencias)
-        total_devedor = round(quantidade_meses * valor_mensalidade, 2)
+        # Cada mês em atraso é cobrado pela mensalidade da sua época.
+        valores = _mensalidades_dabb_por_competencia(db, m, competencias)
+        total_devedor = round(sum(valores), 2)
+        detalhe_valores = " + ".join(
+            f"{valores.count(v)} x R$ {v:.2f}".replace(".", ",") for v in dict.fromkeys(valores)
+        )
         
         competencias_fmt = [_formatar_mes_referencia_compacto(c) for c in competencias]
         competencias_extenso = ", ".join(competencias_fmt)
@@ -9766,6 +9815,7 @@ def exportar_devedores(
             "valor_mensalidade": valor_mensalidade,
             "quantidade_meses": quantidade_meses,
             "total_devedor": total_devedor,
+            "detalhe_valores": detalhe_valores,
             "competencias": competencias,
             "competencias_extenso": competencias_extenso,
         })
@@ -9782,13 +9832,13 @@ def exportar_devedores(
     ws = wb.active
     ws.title = f"Devedores {mes_ref}"
 
-    ws.merge_cells("A1:G1")
+    ws.merge_cells("A1:H1")
     ws["A1"] = f"RELATÓRIO DE ASSOCIADOS DEVEDORES - {mes_ref}"
     ws["A1"].font = Font(bold=True, color="FFFFFF", size=14)
     ws["A1"].fill = PatternFill("solid", fgColor="1E3A5F")
     ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
 
-    headers = ["Matrícula", "Nome Completo", "Telefone/Contato", "Valor Mensalidade (R$)", "Meses Devedores (Qtd)", "Total Devedor (R$)", "Competências em Aberto"]
+    headers = ["Matrícula", "Nome Completo", "Telefone/Contato", "Valor Mensalidade (R$)", "Meses Devedores (Qtd)", "Total Devedor (R$)", "Competências em Aberto", "Cálculo"]
 
     header_row = 3
     for col, header in enumerate(headers, 1):
@@ -9815,6 +9865,7 @@ def exportar_devedores(
         cell_tot.alignment = Alignment(horizontal="right")
         
         ws.cell(row=idx, column=7, value=dev["competencias_extenso"])
+        ws.cell(row=idx, column=8, value=dev["detalhe_valores"])
         total_geral_devedor += dev["total_devedor"]
 
     last_row = max(first_data_row, first_data_row + len(lista_devedores) - 1)
@@ -9826,10 +9877,10 @@ def exportar_devedores(
     cell_tot_summary.number_format = 'R$ #,##0.00'
     cell_tot_summary.alignment = Alignment(horizontal="right")
 
-    _excel_apply_zebra(ws, first_data_row, last_row, 1, 7)
-    _excel_apply_borders(ws, header_row, summary_row, 1, 7)
+    _excel_apply_zebra(ws, first_data_row, last_row, 1, 8)
+    _excel_apply_borders(ws, header_row, summary_row, 1, 8)
     ws.freeze_panes = f"A{first_data_row}"
-    ws.auto_filter.ref = f"A{header_row}:G{last_row}"
+    ws.auto_filter.ref = f"A{header_row}:H{last_row}"
     _excel_autofit_columns(ws, min_width=12, max_width=50)
 
     buf = io.BytesIO()
