@@ -251,8 +251,8 @@ export default function Conciliacao() {
     if (!file) return;
 
     const fileName = (file.name || '').toLowerCase();
-    if (!fileName.endsWith('.csv') && !fileName.endsWith('.ofx') && !fileName.endsWith('.ret') && !fileName.endsWith('.rem')) {
-      toast.error('Selecione um arquivo CSV, OFX, RET ou REM');
+    if (!fileName.endsWith('.csv') && !fileName.endsWith('.ofx')) {
+      toast.error('Selecione um arquivo CSV ou OFX. O retorno do débito automático (RET) é importado em Receitas de Mensalidades.');
       e.target.value = '';
       return;
     }
@@ -298,7 +298,7 @@ export default function Conciliacao() {
           .map(([motivo, qtd]) => `${motivo}: ${qtd}`)
           .join(', ');
         toast(
-          `RET/REM: detalhes ${diagnosticoDabb.linhas_detalhe_encontradas}, válidas ${diagnosticoDabb.linhas_detalhe_validas}` +
+          `RET: detalhes ${diagnosticoDabb.linhas_detalhe_encontradas}, válidas ${diagnosticoDabb.linhas_detalhe_validas}` +
           (resumoMotivos ? `, inválidas por motivo -> ${resumoMotivos}` : '.')
         );
       }

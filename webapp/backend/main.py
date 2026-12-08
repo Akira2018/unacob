@@ -618,6 +618,7 @@ from fastapi import UploadFile, File
 @app.post("/api/conciliacao/importar/pdf-bb")
 async def importar_pdf_bb(
     file: UploadFile = File(...),
+    data_lancamento: Optional[str] = Form(None),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
@@ -639,6 +640,18 @@ async def importar_pdf_bb(
         if not texto:
             raise HTTPException(status_code=400, detail="Nao foi possivel extrair texto do PDF")
 
+        if re.search(r"para Remessa", texto[:500], flags=re.IGNORECASE):
+            raise HTTPException(
+                status_code=400,
+                detail="Este PDF é a REMESSA (cobrança enviada ao banco), não o que foi recebido. Importe o Relatório de Retorno.",
+            )
+        # Blocos sem data e valor são cadastros/exclusões de autorização, não débitos.
+        transacoes = [tx for tx in _iterar_transacoes_pdf_bb(texto) if tx.get("data") or tx.get("valor")]
+        data_credito = _data_credito_dabb_or_400(data_lancamento, [tx["data"] for tx in transacoes if tx.get("data")])
+        conciliacoes_dabb = _indexar_conciliacoes_dabb(db)
+        debitos_recusados = []
+        total_debitado = 0.0
+
         membros_por_codigo_dabb = _indexar_membros_por_codigo_dabb(db)
         importados = []
         linhas_lidas = 0
@@ -657,7 +670,7 @@ async def importar_pdf_bb(
             "exemplos_invalidos": [],
         }
 
-        for indice, tx in enumerate(_iterar_transacoes_pdf_bb(texto), start=1):
+        for indice, tx in enumerate(transacoes, start=1):
             diagnostico_dabb["linhas_detalhe_encontradas"] += 1
             codigo_dabb = tx.get("codigo_dabb")
             data = tx.get("data")
@@ -683,43 +696,48 @@ async def importar_pdf_bb(
             mes_ref = data.strftime("%Y-%m")
             meses_lidos.add(mes_ref)
 
-            existe = _buscar_duplicado_conciliacao(
-                db=db,
-                data_extrato=data,
-                valor_extrato=valor,
-                banco=banco,
-                tipo=tipo,
-                numero_documento=numero_doc,
-                descricao_extrato=descricao,
-            )
+            chave = (codigo_dabb, data, round(valor, 2))
+            existe = conciliacoes_dabb.get(chave)
+            if tx["motivo_recusa"]:
+                _registrar_debito_recusado(db, debitos_recusados, existe, codigo_dabb, data, valor, tx["motivo_recusa"])
+                continue
 
-            if existe:
+            total_debitado += valor
+            if existe and _conciliacao_tem_baixa(db, existe):
                 linhas_duplicadas += 1
                 continue
 
-            observacoes = [
-                f"Arquivo PDF BB: {nome_arquivo}",
-                f"codigo_dabb={codigo_dabb}",
-            ]
-            if nome_pagador:
-                observacoes.append(f"nome={nome_pagador}")
+            if existe:
+                # Importado antes, mas sem baixa: refaz a baixa no mesmo registro.
+                c = existe
+                c.data_extrato = data_credito
+                c.conciliado = False
+            else:
+                observacoes = [
+                    f"Arquivo PDF BB: {nome_arquivo}",
+                    f"codigo_dabb={codigo_dabb}",
+                    f"data_debito={data.isoformat()}",
+                ]
+                if nome_pagador:
+                    observacoes.append(f"nome={nome_pagador}")
 
-            c = models.Conciliacao(
-                id=str(uuid.uuid4()),
-                user_id=current_user.id,
-                data_extrato=data,
-                descricao_extrato=descricao,
-                valor_extrato=valor,
-                tipo=tipo,
-                mes_referencia=mes_ref,
-                banco=banco,
-                numero_documento=numero_doc,
-                conciliado=False,
-                observacoes=" | ".join(observacoes),
-                created_at=datetime.utcnow(),
-                updated_at=datetime.utcnow()
-            )
-            db.add(c)
+                c = models.Conciliacao(
+                    id=str(uuid.uuid4()),
+                    user_id=current_user.id,
+                    data_extrato=data_credito,
+                    descricao_extrato=descricao,
+                    valor_extrato=valor,
+                    tipo=tipo,
+                    mes_referencia=mes_ref,
+                    banco=banco,
+                    numero_documento=numero_doc,
+                    conciliado=False,
+                    observacoes=" | ".join(observacoes),
+                    created_at=datetime.utcnow(),
+                    updated_at=datetime.utcnow()
+                )
+                db.add(c)
+                conciliacoes_dabb[chave] = c
             db.flush()
 
             remessa_item = _localizar_item_remessa_dabb(db, codigo_dabb, valor, data)
@@ -850,6 +868,8 @@ async def importar_pdf_bb(
             "linhas_duplicadas": linhas_duplicadas,
             "linhas_invalidas": linhas_invalidas,
             "total_baixas_automaticas": total_baixas_automaticas,
+            "total_debitado": round(total_debitado, 2),
+            "debitos_recusados": debitos_recusados,
             "total_despesas_automaticas": 0,
             "total_sem_membro": total_sem_membro,
             "total_codigos_ambiguos": total_codigos_ambiguos,
@@ -2012,6 +2032,7 @@ def _competencias_para_cobrir(
     membro: models.Membro,
     mes_referencia: str,
     quantidade: int,
+    incluir_mes_pago: bool = True,
 ) -> list[str]:
     """Escolhe quais competências um pagamento de N meses deve cobrir.
 
@@ -2019,10 +2040,17 @@ def _competencias_para_cobrir(
     antigo para o mais novo - assim um associado que paga vários meses de
     vez em quando primeiro acerta o que já estava pendente. Só avança para
     meses futuros (adiantamento) se ainda faltar quantidade depois de
-    cobrir todo o atraso.
+    cobrir todo o atraso. Meses futuros já pagos são pulados. O próprio
+    `mes_referencia` entra mesmo se já pago, a menos que `incluir_mes_pago=False`.
     """
+    pagas = {
+        mes for (mes,) in db.query(models.Pagamento.mes_referencia).filter(
+            models.Pagamento.membro_id == membro.id,
+            models.Pagamento.status_pagamento == "pago",
+        ).all()
+    }
     abertas = _competencias_em_aberto_ate_mes(db, membro, mes_referencia)
-    if mes_referencia not in abertas:
+    if mes_referencia not in abertas and (incluir_mes_pago or mes_referencia not in pagas):
         abertas = sorted(set(abertas) | {mes_referencia})
 
     if len(abertas) >= quantidade:
@@ -2030,7 +2058,9 @@ def _competencias_para_cobrir(
 
     faltam = quantidade - len(abertas)
     ultimo_mes = abertas[-1] if abertas else mes_referencia
-    seguintes = _competencias_a_partir_do_mes(ultimo_mes, faltam + 1)[1:]
+    # No pior caso todos os meses pagos são futuros: a folga garante `faltam` livres.
+    candidatas = _competencias_a_partir_do_mes(max(ultimo_mes, mes_referencia), faltam + len(pagas) + 1)[1:]
+    seguintes = [mes for mes in candidatas if mes not in pagas][:faltam]
     return abertas + seguintes
 
 
@@ -2584,6 +2614,22 @@ def _baixar_pagamentos_por_remessa_item(
 
     valor_competencias = round(float(remessa_item.valor_competencias or 0), 2)
     membro_item = db.query(models.Membro).filter(models.Membro.id == remessa_item.membro_id).first()
+
+    if membro_item and _meses_pagos(db, membro_item.id, conciliacao.pagamento_id) & set(competencias):
+        # O associado pagou algum desses meses por fora depois da remessa.
+        pagamentos = _baixar_pagamentos_dabb_por_competencias_inferidas(
+            db=db,
+            conciliacao=conciliacao,
+            membro=membro_item,
+            competencias=_inferir_competencias_dabb_por_conciliacao(db, conciliacao, membro_item),
+            user_id=user_id,
+            observacao_origem=observacao_origem,
+        )
+        remessa_item.conciliacao_id = conciliacao.id
+        remessa_item.status = "baixada"
+        remessa_item.updated_at = datetime.utcnow()
+        return pagamentos
+
     if membro_item:
         # Cada mês recebe a mensalidade da sua época (meses antes/depois de reajuste).
         valores_rateio = _ratear_valor_por_mensalidades_do_mes(
@@ -2968,15 +3014,17 @@ def baixa_automatica_pagamentos_banco(
         metrica_match = melhores[0][1]
         membro_obj = db.query(models.Membro).filter(models.Membro.id == membro_match["id"]).first()
 
-        if membro_obj:
-            _baixar_pagamento_mensalidade_por_conciliacao(
-                db=db,
-                conciliacao=conciliacao,
-                membro=membro_obj,
-                user_id=current_user.id,
-                observacao_origem=f"Baixa automática via extrato bancário ({mes_referencia}) - confiança {metrica_match['confianca']}"
-            )
-
+        pagamento = membro_obj and _baixar_pagamento_mensalidade_por_conciliacao(
+            db=db,
+            conciliacao=conciliacao,
+            membro=membro_obj,
+            user_id=current_user.id,
+            observacao_origem=f"Baixa automática via extrato bancário ({mes_referencia}) - confiança {metrica_match['confianca']}",
+            automatico=True,
+        )
+        if not pagamento:
+            total_sem_match += 1
+            continue
 
         membros_ja_baixados.add(membro_match["id"])
         total_baixados += 1
@@ -3141,6 +3189,11 @@ def reprocessar_pendencias_dabb(
     detalhes = []
 
     for conciliacao in conciliacoes_abertas:
+        tx = _linha_dabb_das_observacoes(conciliacao.observacoes)
+        if tx and _motivo_recusa_dabb(tx["codigo_retorno"]):
+            total_sem_match += 1
+            continue
+
         codigo_dabb = _extrair_codigo_dabb_das_observacoes(conciliacao.observacoes)
         if not codigo_dabb:
             total_sem_match += 1
@@ -3236,6 +3289,15 @@ def reparar_pagamentos_dabb_bimestral(
     detalhes = []
 
     for conciliacao in conciliacoes_dabb:
+        # Só divide baixas antigas concentradas num mês. Já dividida: refazer criaria
+        # outra baixa. Sem baixa: reimportar o RET, que pede a data do crédito.
+        if (
+            _competencias_snapshot_de_observacoes(conciliacao.observacoes)
+            or not _conciliacao_tem_baixa(db, conciliacao)
+        ):
+            total_sem_necessidade += 1
+            continue
+
         codigo_dabb = _extrair_codigo_dabb_das_observacoes(conciliacao.observacoes)
         if not codigo_dabb:
             total_sem_match += 1
@@ -3265,11 +3327,6 @@ def reparar_pagamentos_dabb_bimestral(
             total_sem_necessidade += 1
             continue
 
-        snapshot_existente = _competencias_snapshot_de_observacoes(conciliacao.observacoes)
-        if snapshot_existente is not None and snapshot_existente == competencias_inferidas:
-            total_sem_necessidade += 1
-            continue
-
         _baixar_pagamentos_dabb_por_competencias_inferidas(
             db=db,
             conciliacao=conciliacao,
@@ -3291,6 +3348,19 @@ def reparar_pagamentos_dabb_bimestral(
             "data_extrato": str(conciliacao.data_extrato) if conciliacao.data_extrato else None,
             "competencias": competencias_inferidas,
         })
+
+    db.commit()
+    return {
+        "ok": True,
+        "mes_referencia": mes_referencia,
+        "total_analisados": total_analisados,
+        "total_corrigidos": total_corrigidos,
+        "total_sem_match": total_sem_match,
+        "total_ambiguos": total_ambiguos,
+        "total_sem_necessidade": total_sem_necessidade,
+        "detalhes": detalhes,
+    }
+
 
 @app.post("/api/pagamentos/reparar-multimes")
 def reparar_pagamentos_multimes_existentes(
@@ -3434,6 +3504,59 @@ def confirmar_pendencia_conciliacao_manual(
     }
 
 
+PREFIXO_HISTORICO_SUBSTITUICAO = "Substituiu lançamento anterior"
+
+
+def _verificar_meses_ja_pagos(
+    db: Session, req: schemas.PagamentoCreate, valores: dict[str, float]
+) -> dict[str, str]:
+    """Impede que um lançamento apague, sem aviso, o dinheiro de um mês já pago.
+
+    Há um único registro por associado+competência; gravar por cima troca valor e
+    data, e o recebimento original some do balancete. Se algum mês de `valores`
+    já está pago com dados diferentes, recusa com 409, salvo `substituir_pagos`.
+    Devolve, por competência, o histórico a manter nas observações."""
+    nova_data = req.data_pagamento or date.today()
+    conflitos = []
+    historicos: dict[str, str] = {}
+    existentes = db.query(models.Pagamento).filter(
+        models.Pagamento.membro_id == req.membro_id,
+        models.Pagamento.mes_referencia.in_(list(valores)),
+    ).order_by(models.Pagamento.mes_referencia).all()
+
+    for pag in existentes:
+        linhas = [
+            linha for linha in (pag.observacoes or "").splitlines()
+            if linha.startswith(PREFIXO_HISTORICO_SUBSTITUICAO)
+        ]
+        valor_atual = round(float(pag.valor_pago or 0), 2)
+        igual = (
+            (req.status_pagamento or "pago") == "pago"
+            and abs(valor_atual - round(float(valores[pag.mes_referencia] or 0), 2)) < 0.01
+            and pag.data_pagamento == nova_data
+            and pag.data_credito_banco == req.data_credito_banco
+        )
+        if pag.status_pagamento == "pago" and not igual:
+            data_caixa = pag.data_credito_banco or pag.data_pagamento
+            conflitos.append({
+                "mes_referencia": pag.mes_referencia,
+                "valor_pago": valor_atual,
+                "data": str(data_caixa) if data_caixa else None,
+            })
+            data_texto = data_caixa.strftime("%d/%m/%Y") if data_caixa else "sem data"
+            linhas.append(f"{PREFIXO_HISTORICO_SUBSTITUICAO}: R$ {valor_atual:.2f} em {data_texto}")
+        if linhas:
+            historicos[pag.mes_referencia] = "\n".join(linhas)
+
+    if conflitos and not req.substituir_pagos:
+        raise HTTPException(status_code=409, detail={
+            "codigo": "mes_ja_pago",
+            "mensagem": "Há mês já pago neste lançamento. Nada foi gravado.",
+            "conflitos": conflitos,
+        })
+    return historicos
+
+
 @app.post("/api/pagamentos", response_model=schemas.PagamentoResponse)
 def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
     membro = db.query(models.Membro).filter(models.Membro.id == req.membro_id).first()
@@ -3460,12 +3583,20 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         qtd_meses_valor = len(competencias) + meses_extras
         if qtd_meses_valor > len(competencias):
             base_mes = competencias[-1] or req.mes_referencia or date.today().strftime("%Y-%m")
-            for c in _competencias_para_cobrir(db, membro, base_mes, qtd_meses_valor):
-                if c not in competencias:
-                    competencias.append(c)
-            competencias = sorted(set(competencias))
+            # A lista pode trazer meses em aberto que não foram marcados além dos
+            # que cabem no valor: aproveita só `meses_extras` deles.
+            extras = [
+                c for c in _competencias_para_cobrir(
+                    db, membro, base_mes, qtd_meses_valor, incluir_mes_pago=False
+                )
+                if c not in competencias
+            ][:meses_extras]
+            competencias = sorted(set(competencias) | set(extras))
     elif qtd_meses_valor > 1:
-        competencias = _competencias_para_cobrir(db, membro, req.mes_referencia or date.today().strftime("%Y-%m"), qtd_meses_valor)
+        competencias = _competencias_para_cobrir(
+            db, membro, req.mes_referencia or date.today().strftime("%Y-%m"), qtd_meses_valor,
+            incluir_mes_pago=False,
+        )
     else:
         competencias = []
 
@@ -3477,6 +3608,7 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
             taxa_bancaria=0.0,
             valores_mensalidade=[_get_dabb_valor_mensal_padrao_para_mes(db, c) for c in competencias],
         )
+        historicos = _verificar_meses_ja_pagos(db, req, dict(zip(competencias, valores_competencias)))
         pagamentos_processados = []
 
         for idx, competencia in enumerate(competencias):
@@ -3489,7 +3621,8 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
             if len(competencias) > 1:
                 obs_multimes = f"Pagamento acumulado de R$ {valor_pago:.2f} referente a {len(competencias)} meses ({', '.join(competencias)})"
                 obs = f"{obs}\n{obs_multimes}".strip() if obs else obs_multimes
-
+            if historicos.get(competencia):
+                obs = f"{obs}\n{historicos[competencia]}".strip()
 
             if not pag:
                 pag = models.Pagamento(
@@ -3511,8 +3644,9 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
             else:
                 pag.valor_pago = valores_competencias[idx]
                 pag.data_pagamento = req.data_pagamento or date.today()
-                if req.data_credito_banco is not None:
-                    pag.data_credito_banco = req.data_credito_banco
+                # Sempre a data informada agora (mesmo vazia): herdar o crédito do
+                # lançamento anterior jogaria o valor no mês errado do balancete.
+                pag.data_credito_banco = req.data_credito_banco
                 pag.status_pagamento = req.status_pagamento or "pago"
                 pag.forma_pagamento = req.forma_pagamento or pag.forma_pagamento
                 if req.comprovante:
@@ -3526,14 +3660,19 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         db.commit()
         return pagamentos_processados[-1]
 
+    historicos = _verificar_meses_ja_pagos(db, req, {req.mes_referencia: valor_pago})
+
     # Check if payment already exists for 1 single month
     existing = db.query(models.Pagamento).filter(
         models.Pagamento.membro_id == req.membro_id,
         models.Pagamento.mes_referencia == req.mes_referencia
     ).first()
     if existing:
-        for k, v in req.dict(exclude_none=True, exclude={"competencias"}).items():
+        for k, v in req.dict(exclude_none=True, exclude={"competencias", "substituir_pagos"}).items():
             setattr(existing, k, v)
+        existing.data_credito_banco = req.data_credito_banco
+        if historicos.get(req.mes_referencia):
+            existing.observacoes = f"{req.observacoes or ''}\n{historicos[req.mes_referencia]}".strip()
         existing.updated_at = datetime.utcnow()
         db.commit()
         db.refresh(existing)
@@ -3544,7 +3683,7 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         id=str(uuid.uuid4()),
         created_at=datetime.utcnow(),
         updated_at=datetime.utcnow(),
-        **req.dict(exclude={"competencias"})
+        **req.dict(exclude={"competencias", "substituir_pagos"})
     )
     db.add(p)
     db.commit()
@@ -6762,14 +6901,18 @@ def processar_conciliacao_ofx_mes(
         if conciliacao.tipo == "credito" and not conciliacao.pagamento_id and _descricao_credito_parece_mensalidade_ofx(conciliacao.descricao_extrato):
             membro = _escolher_membro_para_credito_ofx(db, conciliacao)
             if membro:
-                _baixar_pagamento_mensalidade_por_conciliacao(
+                pagamento = _baixar_pagamento_mensalidade_por_conciliacao(
                     db=db,
                     conciliacao=conciliacao,
                     membro=membro,
                     user_id=current_user.id,
                     observacao_origem=f"Baixa automática via processamento OFX ({mes_referencia})",
+                    automatico=True,
                 )
-                total_creditos_baixados += 1
+                if pagamento:
+                    total_creditos_baixados += 1
+                else:
+                    creditos_sem_match += 1
             else:
                 creditos_sem_match += 1
 
@@ -7017,6 +7160,88 @@ def _buscar_duplicado_conciliacao(
     return None
 
 
+def _indexar_conciliacoes_dabb(db: Session) -> dict[tuple, models.Conciliacao]:
+    """Débitos já importados por (código, data do débito no arquivo, valor). A data
+    vem da linha original porque `data_extrato` guarda a data do crédito em conta."""
+    indice = {}
+    for c in db.query(models.Conciliacao).filter(
+        models.Conciliacao.tipo == "credito",
+        models.Conciliacao.observacoes.like("%codigo_dabb=%"),
+    ).all():
+        tx = _linha_dabb_das_observacoes(c.observacoes)
+        data_match = re.search(r"data_debito=(\d{4}-\d{2}-\d{2})", c.observacoes or "")
+        if tx:
+            data_debito = tx["data"]
+        elif data_match:
+            data_debito = date.fromisoformat(data_match.group(1))
+        else:
+            data_debito = c.data_extrato
+        indice[(
+            _extrair_codigo_dabb_das_observacoes(c.observacoes), data_debito, round(float(c.valor_extrato or 0), 2)
+        )] = c
+    return indice
+
+
+def _conciliacao_tem_baixa(db: Session, conciliacao: models.Conciliacao) -> bool:
+    if conciliacao.outra_renda_id:
+        return True
+    return bool(conciliacao.pagamento_id) and db.query(models.Pagamento.id).filter(
+        models.Pagamento.id == conciliacao.pagamento_id
+    ).first() is not None
+
+
+def _registrar_debito_recusado(
+    db: Session,
+    recusados: list[dict],
+    existente: Optional[models.Conciliacao],
+    codigo_dabb: str,
+    data_debito: date,
+    valor: float,
+    motivo: str,
+) -> None:
+    """O banco não debitou: não é recebimento. Se uma importação antiga gravou essa
+    linha como crédito e não há baixa, retira; se há baixa, só avisa."""
+    membro = db.query(models.Membro).filter(
+        models.Membro.codigo_dabb.in_(_variantes_codigo_dabb(codigo_dabb))
+    ).first()
+    baixa_indevida = bool(existente) and _conciliacao_tem_baixa(db, existente)
+    if existente and not baixa_indevida:
+        db.delete(existente)
+        db.flush()
+    recusados.append({
+        "codigo_dabb": codigo_dabb,
+        "nome": membro.nome_completo if membro else None,
+        "data": data_debito.isoformat(),
+        "valor": valor,
+        "motivo": motivo,
+        "baixa_indevida": baixa_indevida,
+    })
+
+
+def _data_credito_dabb_or_400(data_lancamento: Optional[str], datas_debito: list[date]) -> date:
+    """Data em que o banco creditou o convênio. Obrigatória: o crédito cai dias após
+    o débito, quase sempre no mês seguinte, e o balancete segue o crédito."""
+    if not (data_lancamento or "").strip():
+        raise HTTPException(
+            status_code=400,
+            detail='Informe a data do crédito em conta (linha "CREDITO CONVENIO" do extrato) '
+                   "na tela Receitas de Mensalidades antes de importar o retorno do débito automático.",
+        )
+    try:
+        data_credito = datetime.strptime(data_lancamento.strip()[:10], "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Data de lançamento inválida (use AAAA-MM-DD)")
+    if datas_debito:
+        ultimo = max(datas_debito)
+        if not 0 <= (data_credito - ultimo).days <= 15:
+            raise HTTPException(
+                status_code=400,
+                detail=f"A data do crédito ({data_credito:%d/%m/%Y}) não combina com a data do débito no arquivo "
+                       f"({ultimo:%d/%m/%Y}). Confira no extrato: o crédito cai poucos dias depois do débito.",
+            )
+    return data_credito
+
+
 def _descricao_indica_linha_saldo(descricao: Optional[str]) -> bool:
     txt = _normalizar_texto_chave(descricao)
     if not txt:
@@ -7115,7 +7340,12 @@ def _anexar_snapshot_dabb_observacoes(
         complementos.append(f"mensalidade_snapshot={round(float(valor_mensalidade or 0), 2):.2f}")
     if "taxa_bancaria_snapshot=" not in observacoes:
         complementos.append(f"taxa_bancaria_snapshot={round(float(taxa_bancaria or 0), 2):.2f}")
-    if competencias and "competencias_snapshot=" not in observacoes:
+    if competencias and "competencias_snapshot=" in observacoes:
+        observacoes = re.sub(
+            r"competencias_snapshot=[0-9,\-]+", f"competencias_snapshot={','.join(competencias)}", observacoes
+        )
+        conciliacao.observacoes = observacoes
+    elif competencias:
         complementos.append(f"competencias_snapshot={','.join(competencias)}")
 
     if complementos:
@@ -7144,12 +7374,39 @@ def _indexar_membros_por_codigo_dabb(db: Session) -> dict[str, list[models.Membr
     return indice
 
 
-def _parse_valor_dabb(valor_raw: str) -> float:
-    digits = re.sub(r"\D", "", (valor_raw or "").strip())
-    if not digits:
-        raise ValueError("VALOR DABB invalido")
-    # Layout bancario costuma enviar 3 casas implicitas.
-    return round(int(digits) / 1000, 2)
+# Códigos de retorno do débito automático (layout FEBRABAN 150, registro F).
+# Só estes significam que o dinheiro entrou; qualquer outro é débito recusado.
+DABB_RETORNOS_DEBITADOS = {"00", "31"}
+DABB_MOTIVOS_RECUSA = {
+    "01": "sem saldo na conta",
+    "02": "conta não cadastrada",
+    "04": "outras restrições",
+    "10": "agência em encerramento",
+    "12": "valor inválido",
+    "13": "data de lançamento inválida",
+    "14": "agência inválida",
+    "15": "conta inválida",
+    "18": "data do débito anterior à do processamento",
+    "30": "sem contrato de débito automático",
+}
+
+
+def _motivo_recusa_dabb(codigo_retorno: Optional[str]) -> Optional[str]:
+    """None se o débito foi efetuado; senão, o motivo da recusa."""
+    if not codigo_retorno or codigo_retorno in DABB_RETORNOS_DEBITADOS:
+        return None
+    return DABB_MOTIVOS_RECUSA.get(codigo_retorno, f"código de retorno {codigo_retorno}")
+
+
+def _linha_dabb_das_observacoes(observacoes: Optional[str]) -> Optional[dict]:
+    """Relê a linha original do RET guardada na conciliação."""
+    match = re.search(r"linha=([EF][^|\n]*)", observacoes or "")
+    if not match:
+        return None
+    try:
+        return _parse_linha_dabb(match.group(1))
+    except ValueError:
+        return None
 
 
 def _extrair_codigo_barras_dabb(payload: str, data_tx: date) -> Optional[str]:
@@ -7164,51 +7421,6 @@ def _extrair_codigo_barras_dabb(payload: str, data_tx: date) -> Optional[str]:
 
     codigo_barras = payload[:data_idx]
     return codigo_barras or None
-
-
-def _iterar_transacoes_dabb(texto: str):
-    for raw_line in texto.splitlines():
-        line = raw_line.rstrip("\r\n")
-        line_normalized = line.lstrip("\ufeff ").rstrip()
-        if not line_normalized or line_normalized[:1] not in {"E", "F"}:
-            continue
-
-        match = re.match(r"^(?P<tipo_registro>[EF])(?P<codigo>\d{8,20})\s+(?P<payload>\d+)\s*(?P<status>\d)?$", line_normalized)
-        if not match:
-            continue
-
-        codigo_dabb = _normalizar_codigo_dabb(match.group("codigo"))
-        payload = match.group("payload") or ""
-        data_tx = _extrair_data_dabb_payload(payload)
-        if not codigo_dabb or not data_tx:
-            continue
-
-        codigo_barras = _extrair_codigo_barras_dabb(payload, data_tx)
-        data_token = data_tx.strftime("%Y%m%d")
-        data_idx = payload.find(data_token)
-        if data_idx < 0:
-            continue
-
-        depois_data = payload[data_idx + len(data_token):]
-        # Nos arquivos DABB de mensalidade, o valor vem logo após a data
-        # com 16 dígitos implícitos e 3 casas decimais: 0000000000067000 -> 67,00.
-        if len(depois_data) < 16:
-            continue
-
-        valor_tx = _parse_valor_dabb(depois_data[:16])
-        numero_documento = depois_data[16:] or None
-
-        yield {
-            "data": data_tx,
-            "valor": valor_tx,
-            "tipo": "credito",
-            "descricao": f"Mensalidade DABB {codigo_dabb}",
-            "numero_documento": numero_documento,
-            "codigo_dabb": codigo_dabb,
-            "codigo_barras": codigo_barras,
-            "linha_original": line_normalized,
-            "tipo_registro": match.group("tipo_registro"),
-        }
 
 
 def _extrair_data_dabb_payload(payload: str, data_fallback: Optional[date] = None) -> Optional[date]:
@@ -7262,7 +7474,7 @@ def _parse_linha_dabb(line: str, data_fallback: Optional[date] = None) -> dict:
     if not line_normalized or line_normalized[:1] not in {"E", "F"}:
         raise ValueError("registro_nao_detalhe")
 
-    match = re.match(r"^(?P<tipo_registro>[EF])(?P<codigo>\d{8,20})\s+(?P<payload>\d+)\s*(?P<status>\d)?$", line_normalized)
+    match = re.match(r"^(?P<tipo_registro>[EF])(?P<codigo>\d{8,20})\s+(?P<payload>\d\S*)\s*(?P<status>\d)?$", line_normalized)
     if not match:
         raise ValueError("layout_invalido")
 
@@ -7282,10 +7494,12 @@ def _parse_linha_dabb(line: str, data_fallback: Optional[date] = None) -> dict:
         raise ValueError("data_nao_localizada")
 
     depois_data = payload[data_idx + len(data_token):]
-    if len(depois_data) < 16:
+    # Após a data: valor com 15 dígitos (2 decimais) e código de retorno com 2.
+    if not re.match(r"\d{17}", depois_data):
         raise ValueError("valor_invalido")
 
-    valor_tx = _parse_valor_dabb(depois_data[:16])
+    valor_tx = round(int(depois_data[:15]) / 100, 2)
+    codigo_retorno = depois_data[15:17] if match.group("tipo_registro") == "F" else None
     numero_documento = depois_data[16:] or None
 
     return {
@@ -7298,6 +7512,7 @@ def _parse_linha_dabb(line: str, data_fallback: Optional[date] = None) -> dict:
         "codigo_barras": codigo_barras,
         "linha_original": line_normalized,
         "tipo_registro": match.group("tipo_registro"),
+        "codigo_retorno": codigo_retorno,
     }
 
 
@@ -7310,7 +7525,7 @@ def _iterar_transacoes_pdf_bb(texto: str):
     for bloco in blocos:
         nome_match = re.search(r"Nome[. ]*:\s*(.*)", bloco, flags=re.IGNORECASE)
         codigo_match = re.search(
-            r"Identifica(?:ç|c)ão P/d[ée]bito:\s*(\d+)",
+            r"Identifica(?:dor|[çc][ãa]o) P/d[ée]bito:\s*(\d+)",
             bloco,
             flags=re.IGNORECASE,
         )
@@ -7332,7 +7547,12 @@ def _iterar_transacoes_pdf_bb(texto: str):
             data_tx = None
             valor_tx = None
 
+        situacao_match = re.search(r"Situa(?:ç|c)ão[. ]*:\s*(.*)", bloco, flags=re.IGNORECASE)
+        situacao = (situacao_match.group(1) if situacao_match else "").strip()
+        recusado = re.match(r"D[ée]bito n[ãa]o efetuado[\s-]*(.*)", situacao, flags=re.IGNORECASE)
+
         yield {
+            "motivo_recusa": (recusado.group(1).strip() or "débito não efetuado") if recusado else None,
             "data": data_tx,
             "valor": abs(float(valor_tx or 0)) if valor_tx is not None else None,
             "tipo": "credito",
@@ -7373,76 +7593,125 @@ def _quantidade_meses_cobertos_pelo_valor(valor_disponivel: float, valor_mensali
 
 
 
+def _pagamento_ja_lancado_para_credito(
+    db: Session, conciliacao: models.Conciliacao, membro: models.Membro
+) -> tuple[Optional[models.Pagamento], bool]:
+    """Procura o pagamento digitado à mão para este mesmo crédito do extrato: mesma
+    soma, até 5 dias de diferença, não ligado a outro lançamento bancário.
+
+    Devolve (pagamento, duvida). `duvida`: há lançamento ainda não ligado no mesmo
+    mês com outro valor; pode ser este dinheiro digitado junto com outro depósito."""
+    if not conciliacao.data_extrato:
+        return None, False
+    ligados = {
+        pid for (pid,) in db.query(models.Conciliacao.pagamento_id).filter(
+            models.Conciliacao.pagamento_id.isnot(None), models.Conciliacao.id != conciliacao.id
+        )
+    }
+    por_data = defaultdict(list)
+    for pag in db.query(models.Pagamento).filter(
+        models.Pagamento.membro_id == membro.id, models.Pagamento.status_pagamento == "pago"
+    ).order_by(models.Pagamento.mes_referencia):
+        data_caixa = pag.data_credito_banco or pag.data_pagamento
+        if data_caixa:
+            por_data[data_caixa].append(pag)
+
+    valor = float(conciliacao.valor_extrato or 0)
+    duvida = False
+    for data_caixa, pags in sorted(por_data.items(), key=lambda i: abs((i[0] - conciliacao.data_extrato).days)):
+        if any(p.id in ligados for p in pags):
+            continue
+        perto = abs((data_caixa - conciliacao.data_extrato).days) <= 5
+        if perto and abs(sum(float(p.valor_pago or 0) for p in pags) - valor) < 0.01:
+            return pags[-1], False
+        mesmo_mes = (data_caixa.year, data_caixa.month) == (
+            conciliacao.data_extrato.year, conciliacao.data_extrato.month
+        )
+        duvida = duvida or perto or mesmo_mes
+    return None, duvida
+
+
 def _baixar_pagamento_mensalidade_por_conciliacao(
     db: Session,
     conciliacao: models.Conciliacao,
     membro: models.Membro,
     user_id: str,
     observacao_origem: str,
-):
+    automatico: bool = False,
+) -> Optional[models.Pagamento]:
+    """Baixa um crédito do extrato sem nunca gravar por cima de mês já pago.
+
+    Se o crédito já foi digitado à mão, só faz a ligação. No processamento automático
+    só baixa o que não deixa dúvida (mês em aberto e valor que fecha com as
+    mensalidades); o resto devolve None e fica pendente para conferência. Quando a
+    pessoa confirmou o associado, usa os meses em aberto."""
     mes_ref = conciliacao.mes_referencia or (
         conciliacao.data_extrato.strftime("%Y-%m") if conciliacao.data_extrato else None
     )
     if not mes_ref:
         raise ValueError("Mes de referencia nao identificado para a conciliacao")
 
-    valor_extrato = float(conciliacao.valor_extrato or 0)
-    valor_mensalidade = _valor_mensalidade_dabb_membro(db, membro)
-    codigo_dabb = _extrair_codigo_dabb_das_observacoes(conciliacao.observacoes)
-    taxa_bancaria = _get_dabb_taxa_bimestral(db) if codigo_dabb else 0.0
-
-    quantidade_meses = _quantidade_meses_cobertos_pelo_valor(valor_extrato - taxa_bancaria, valor_mensalidade)
-    if quantidade_meses > 1:
-        competencias = _competencias_para_cobrir(db, membro, mes_ref, quantidade_meses)
-        _anexar_snapshot_dabb_observacoes(conciliacao, valor_mensalidade, taxa_bancaria, competencias)
-        pagamentos = _baixar_pagamentos_dabb_por_competencias_inferidas(
+    if _extrair_codigo_dabb_das_observacoes(conciliacao.observacoes):
+        return _baixar_pagamentos_dabb_por_competencias_inferidas(
             db=db,
             conciliacao=conciliacao,
             membro=membro,
-            competencias=competencias,
+            competencias=_inferir_competencias_dabb_por_conciliacao(db, conciliacao, membro),
             user_id=user_id,
             observacao_origem=observacao_origem,
-            forma_pagamento="debito_automatico_bimestral" if codigo_dabb else "debito_automatico",
-        )
-        return pagamentos[-1]
+        )[-1]
 
-    pagamento = db.query(models.Pagamento).filter(
-        models.Pagamento.membro_id == membro.id,
-        models.Pagamento.mes_referencia == mes_ref
-    ).order_by(models.Pagamento.updated_at.desc(), models.Pagamento.created_at.desc()).first()
-
-    observacao = observacao_origem.strip()
-    if pagamento:
-        pagamento.valor_pago = valor_extrato
-        pagamento.status_pagamento = "pago"
-        pagamento.data_pagamento = conciliacao.data_extrato
-        pagamento.forma_pagamento = "debito_automatico"
-        pagamento.observacoes = (
-            (pagamento.observacoes + "\n") if pagamento.observacoes else ""
-        ) + observacao
-        pagamento.updated_at = datetime.utcnow()
-    else:
-        pagamento = models.Pagamento(
-            id=str(uuid.uuid4()),
-            membro_id=membro.id,
-            valor_pago=valor_extrato,
-            mes_referencia=mes_ref,
-            data_pagamento=conciliacao.data_extrato,
-            status_pagamento="pago",
-            forma_pagamento="debito_automatico",
-            observacoes=observacao,
-            created_at=datetime.utcnow(),
-            updated_at=datetime.utcnow()
-        )
-        db.add(pagamento)
+    ja_lancado, duvida = _pagamento_ja_lancado_para_credito(db, conciliacao, membro)
+    if ja_lancado:
+        conciliacao.pagamento_id = ja_lancado.id
+        conciliacao.conciliado = True
+        conciliacao.observacoes = (
+            (conciliacao.observacoes + "\n") if conciliacao.observacoes else ""
+        ) + f"Ligado ao pagamento já lançado de {membro.nome_completo}"
+        conciliacao.updated_at = datetime.utcnow()
         db.flush()
+        return ja_lancado
 
-    conciliacao.pagamento_id = pagamento.id
-    conciliacao.conciliado = True
-    conciliacao.updated_at = datetime.utcnow()
+    valor_extrato = round(float(conciliacao.valor_extrato or 0), 2)
+    pagas = _meses_pagos(db, membro.id)
+    competencias = _competencias_por_soma_exata(db, membro, mes_ref, valor_extrato, pagas)
 
-    _register_transaction(db, pagamento, user_id)
-    return pagamento
+    if automatico:
+        motivo = None
+        if mes_ref in pagas:
+            motivo = f"mês {mes_ref} já está pago"
+        elif duvida:
+            motivo = "já há lançamento no mês com outro valor"
+        elif not competencias:
+            motivo = "valor não fecha com as mensalidades em aberto"
+        if motivo:
+            aviso = f"Conferir crédito de {membro.nome_completo}: {motivo}."
+            if aviso not in (conciliacao.observacoes or ""):
+                conciliacao.observacoes = (
+                    (conciliacao.observacoes + "\n") if conciliacao.observacoes else ""
+                ) + aviso
+            return None
+
+    if not competencias:
+        quantidade_meses = _quantidade_meses_cobertos_pelo_valor(
+            valor_extrato, _valor_mensalidade_dabb_membro(db, membro)
+        )
+        if quantidade_meses <= 1 and mes_ref not in pagas:
+            competencias = [mes_ref]
+        else:
+            competencias = _competencias_para_cobrir(
+                db, membro, mes_ref, max(1, quantidade_meses), incluir_mes_pago=False
+            )
+
+    return _baixar_pagamentos_dabb_por_competencias_inferidas(
+        db=db,
+        conciliacao=conciliacao,
+        membro=membro,
+        competencias=competencias,
+        user_id=user_id,
+        observacao_origem=observacao_origem,
+        forma_pagamento="debito_automatico",
+    )[-1]
 
 
 MAX_ANOS_RETROATIVOS_SEM_FILIACAO = 3
@@ -7481,66 +7750,68 @@ def _competencias_em_aberto_ate_mes(
     return [mes for mes in meses_considerados if mes not in pagas]
 
 
+def _meses_pagos(db: Session, membro_id: str, ignorar_pagamento_id: Optional[str] = None) -> set[str]:
+    q = db.query(models.Pagamento.mes_referencia).filter(
+        models.Pagamento.membro_id == membro_id,
+        models.Pagamento.status_pagamento == "pago",
+    )
+    if ignorar_pagamento_id:
+        q = q.filter(models.Pagamento.id != ignorar_pagamento_id)
+    return {mes for (mes,) in q.all()}
+
+
+def _competencias_por_soma_exata(
+    db: Session, membro: models.Membro, mes_fim: str, valor: float, pagas: set[str], folga: float = 0.05
+) -> list[str]:
+    """Meses em aberto, de `mes_fim` para trás, cuja soma das mensalidades (cada uma
+    com o valor da sua época) dá `valor`. Lista vazia se nenhuma soma fecha."""
+    ano_fim, _ = _parse_mes_referencia_or_400(mes_fim)
+    escolhidas: list[str] = []
+    soma = 0.0
+    for mes in reversed(_meses_entre(f"{ano_fim - 2}-01", mes_fim)):
+        if mes in pagas:
+            continue
+        escolhidas.append(mes)
+        soma = round(soma + _mensalidades_dabb_por_competencia(db, membro, [mes])[0], 2)
+        if abs(valor - soma) <= folga:
+            return sorted(escolhidas)
+        if soma > valor:
+            break
+    return []
+
+
 def _inferir_competencias_dabb_por_conciliacao(
     db: Session,
     conciliacao: models.Conciliacao,
     membro: models.Membro,
 ) -> list[str]:
+    """Meses que um débito automático quita. Nunca devolve mês já pago por outro
+    recebimento: há um registro por associado+mês e gravar por cima apagaria o
+    dinheiro anterior.
+
+    Primeiro procura, do fim do bimestre para trás, os meses em aberto cuja soma
+    das mensalidades (cada uma com o valor da sua época) dá o valor debitado - ex.:
+    2 x 33 + 2 x 35 quando há atraso de antes do reajuste. Sem soma exata, usa a
+    quantidade de meses que cabe no valor."""
     mes_ref = conciliacao.mes_referencia or (
         conciliacao.data_extrato.strftime("%Y-%m") if conciliacao.data_extrato else None
     )
     if not mes_ref:
         return []
 
-    valor_extrato = round(float(conciliacao.valor_extrato or 0), 2)
-    mes_inicio_bimestre, mes_fim_bimestre = _normalizar_inicio_bimestre(mes_ref)
-    competencias_bimestre = _meses_entre(mes_inicio_bimestre, mes_fim_bimestre)
     valor_mensalidade, taxa_bancaria = _snapshot_dabb_da_conciliacao(db, conciliacao, membro)
-    valor_competencias = round(valor_extrato - taxa_bancaria, 2)
-    quantidade_competencias = _quantidade_meses_cobertos_pelo_valor(valor_competencias, valor_mensalidade)
+    valor = round(float(conciliacao.valor_extrato or 0) - taxa_bancaria, 2)
+    _, mes_fim = _normalizar_inicio_bimestre(mes_ref)
+    # O próprio pagamento desta conciliação (baixa sendo refeita) não é conflito.
+    pagas = _meses_pagos(db, membro.id, ignorar_pagamento_id=conciliacao.pagamento_id)
 
-    if quantidade_competencias == len(competencias_bimestre) and quantidade_competencias > 0:
-        return competencias_bimestre
+    # A folga cobre a taxa repetida quando o débito junta dois bimestres.
+    exatas = _competencias_por_soma_exata(db, membro, mes_fim, valor, pagas, folga=taxa_bancaria + 0.05)
+    if exatas:
+        return exatas
 
-    if _conciliacao_dabb_representa_bimestre_fechado(
-        db=db,
-        conciliacao=conciliacao,
-        membro=membro,
-        competencias_bimestre=competencias_bimestre,
-        mes_ref=mes_ref,
-        mes_fim_bimestre=mes_fim_bimestre,
-        valor_extrato=valor_extrato,
-    ):
-        return competencias_bimestre
-
-    competencias_em_aberto = _competencias_em_aberto_ate_mes(db, membro, mes_ref)
-    if not competencias_em_aberto or len(competencias_em_aberto) < quantidade_competencias:
-        return []
-
-    return competencias_em_aberto[:quantidade_competencias]
-
-
-def _conciliacao_dabb_representa_bimestre_fechado(
-    db: Session,
-    conciliacao: models.Conciliacao,
-    membro: models.Membro,
-    competencias_bimestre: list[str],
-    mes_ref: str,
-    mes_fim_bimestre: str,
-    valor_extrato: float,
-) -> bool:
-    if mes_ref != mes_fim_bimestre or len(competencias_bimestre) <= 1:
-        return False
-
-    pagamento_mes_atual = db.query(models.Pagamento).filter(
-        models.Pagamento.membro_id == membro.id,
-        models.Pagamento.mes_referencia == mes_ref,
-    ).order_by(models.Pagamento.updated_at.desc(), models.Pagamento.created_at.desc()).first()
-
-    if not pagamento_mes_atual:
-        return False
-
-    return abs(float(pagamento_mes_atual.valor_pago or 0) - valor_extrato) <= 0.05
+    quantidade = max(1, _quantidade_meses_cobertos_pelo_valor(valor, valor_mensalidade))
+    return _competencias_para_cobrir(db, membro, mes_fim, quantidade, incluir_mes_pago=False)
 
 
 def _ratear_valor_por_mensalidades_do_mes(valor_total: float, mensalidades: list[float]) -> list[float]:
@@ -7883,13 +8154,14 @@ async def importar_extrato_arquivo(
     current_user=Depends(get_current_user)
 ):
     """
-    Importa extrato bancário em formato CSV, OFX, REM ou RET.
+    Importa extrato bancário em formato CSV, OFX ou RET.
     CSV suportado:
     1. Simples: data, descricao, tipo (credito|debito), valor
     2. Banco Real: Data, Lançamento, Detalhes, Nº documento, Valor, Tipo Lançamento
-    REM/RET:
-    - Registros de mensalidade com codigo DABB na linha de detalhe "E"
-    - Faz baixa automática na mensalidade usando Membro.codigo_dabb
+    RET (retorno do débito automático):
+    - Registros "F", com baixa na mensalidade usando Membro.codigo_dabb
+    - Só os débitos efetuados; os recusados voltam em `debitos_recusados`
+    - Exige `data_lancamento`, o dia do crédito em conta
     """
     try:
         import csv
@@ -7904,20 +8176,13 @@ async def importar_extrato_arquivo(
         ext = Path((file.filename or "").strip().lower()).suffix
         is_ofx_content = "<OFX" in text.upper() or "<STMTTRN>" in text.upper()
 
-        if ext not in {".csv", ".ofx", ".ret", ".rem"} and not is_ofx_content:
-            raise HTTPException(status_code=400, detail="Arquivo deve ser CSV, OFX, RET ou REM")
-
-        # Data de lançamento (opcional, só usada no ramo RET/REM abaixo): quando informada,
-        # substitui a data lida do arquivo. Necessário porque um RET de débito em conta pode
-        # trazer datas de competência de meses anteriores (ex.: julho/agosto) mesmo quando o
-        # crédito na conta só ocorre depois (ex.: setembro) - o valor precisa cair no mês em
-        # que o dinheiro realmente entrou, para não distorcer o balancete.
-        data_lancamento_override: Optional[date] = None
-        if data_lancamento:
-            try:
-                data_lancamento_override = datetime.strptime(data_lancamento.strip()[:10], "%Y-%m-%d").date()
-            except ValueError:
-                raise HTTPException(status_code=400, detail="Data de lançamento inválida (use AAAA-MM-DD)")
+        if ext == ".rem":
+            raise HTTPException(
+                status_code=400,
+                detail="O arquivo REM é a cobrança enviada ao banco, não o que foi recebido. Importe o arquivo de retorno (.RET).",
+            )
+        if ext not in {".csv", ".ofx", ".ret"} and not is_ofx_content:
+            raise HTTPException(status_code=400, detail="Arquivo deve ser CSV, OFX ou RET")
 
         importados = []
         linhas_lidas = 0
@@ -7926,6 +8191,9 @@ async def importar_extrato_arquivo(
         meses_lidos = set()
         total_baixas_automaticas = 0
         total_despesas_automaticas = 0
+        total_a_conferir = 0
+        debitos_recusados = []
+        total_debitado = 0.0
         total_sem_membro = 0
         total_codigos_ambiguos = 0
         codigos_sem_membro = {}
@@ -7987,14 +8255,18 @@ async def importar_extrato_arquivo(
                     if tipo == "credito" and _descricao_credito_parece_mensalidade_ofx(descricao):
                         membro = _escolher_membro_para_credito_ofx(db, c)
                         if membro:
-                            _baixar_pagamento_mensalidade_por_conciliacao(
+                            pagamento = _baixar_pagamento_mensalidade_por_conciliacao(
                                 db=db,
                                 conciliacao=c,
                                 membro=membro,
                                 user_id=current_user.id,
                                 observacao_origem=f"Baixa automática via arquivo OFX ({mes_ref})",
+                                automatico=True,
                             )
-                            total_baixas_automaticas += 1
+                            if pagamento:
+                                total_baixas_automaticas += 1
+                            else:
+                                total_a_conferir += 1
                         else:
                             total_sem_membro += 1
 
@@ -8023,9 +8295,17 @@ async def importar_extrato_arquivo(
                 except Exception:
                     linhas_invalidas += 1
                     continue
-        elif ext in {".ret", ".rem"}:
+        elif ext == ".ret":
             membros_por_codigo_dabb = _indexar_membros_por_codigo_dabb(db)
             data_header_dabb = _extrair_data_header_dabb(text)
+            datas_debito = []
+            for linha in text.splitlines():
+                try:
+                    datas_debito.append(_parse_linha_dabb(linha, data_fallback=data_header_dabb)["data"])
+                except ValueError:
+                    continue
+            data_credito = _data_credito_dabb_or_400(data_lancamento, datas_debito)
+            conciliacoes_dabb = _indexar_conciliacoes_dabb(db)
             encontrou_linha_detalhe = False
 
             for numero_linha, raw_line in enumerate(text.splitlines(), start=1):
@@ -8033,7 +8313,7 @@ async def importar_extrato_arquivo(
                 line_normalized = line.lstrip("\ufeff ").rstrip()
                 if not line:
                     continue
-                if line_normalized[:1] not in {"E", "F"}:
+                if line_normalized[:1] != "F":
                     continue
 
                 encontrou_linha_detalhe = True
@@ -8067,52 +8347,52 @@ async def importar_extrato_arquivo(
                     mes_ref = data.strftime("%Y-%m")
                     meses_lidos.add(mes_ref)
 
-                    existe = _buscar_duplicado_conciliacao(
-                        db=db,
-                        data_extrato=data,
-                        valor_extrato=valor,
-                        banco=banco,
-                        tipo=tipo,
-                        numero_documento=numero_doc,
-                        descricao_extrato=descricao,
-                    )
+                    chave = (codigo_dabb, data, round(valor, 2))
+                    existe = conciliacoes_dabb.get(chave)
+                    motivo_recusa = _motivo_recusa_dabb(tx["codigo_retorno"])
+                    if motivo_recusa:
+                        _registrar_debito_recusado(db, debitos_recusados, existe, codigo_dabb, data, valor, motivo_recusa)
+                        continue
 
-                    if existe:
+                    total_debitado += valor
+                    if existe and _conciliacao_tem_baixa(db, existe):
                         linhas_duplicadas += 1
                         continue
 
-                    observacoes_partes = [
-                        f"Arquivo DABB {ext.upper()}",
-                        f"codigo_dabb={codigo_dabb}",
-                    ]
-                    if codigo_barras:
-                        observacoes_partes.append(f"codigo_barras={codigo_barras}")
-                    observacoes_partes.append(f"linha={linha_original}")
+                    # `mes_referencia` guarda o mês do débito (define os meses quitados);
+                    # `data_extrato` guarda o dia do crédito (define o mês do balancete).
+                    if existe:
+                        # Importado antes, mas sem baixa: refaz a baixa no mesmo registro.
+                        c = existe
+                        c.data_extrato = data_credito
+                        c.conciliado = False
+                    else:
+                        observacoes_partes = [
+                            f"Arquivo DABB {ext.upper()}",
+                            f"codigo_dabb={codigo_dabb}",
+                        ]
+                        if codigo_barras:
+                            observacoes_partes.append(f"codigo_barras={codigo_barras}")
+                        observacoes_partes.append(f"linha={linha_original}")
 
-                    c = models.Conciliacao(
-                        id=str(uuid.uuid4()),
-                        user_id=current_user.id,
-                        data_extrato=data,
-                        descricao_extrato=descricao,
-                        valor_extrato=valor,
-                        tipo=tipo,
-                        mes_referencia=mes_ref,
-                        banco=banco,
-                        numero_documento=numero_doc,
-                        conciliado=False,
-                        observacoes=" | ".join(observacoes_partes),
-                        created_at=datetime.utcnow(),
-                        updated_at=datetime.utcnow()
-                    )
-                    db.add(c)
+                        c = models.Conciliacao(
+                            id=str(uuid.uuid4()),
+                            user_id=current_user.id,
+                            data_extrato=data_credito,
+                            descricao_extrato=descricao,
+                            valor_extrato=valor,
+                            tipo=tipo,
+                            mes_referencia=mes_ref,
+                            banco=banco,
+                            numero_documento=numero_doc,
+                            conciliado=False,
+                            observacoes=" | ".join(observacoes_partes),
+                            created_at=datetime.utcnow(),
+                            updated_at=datetime.utcnow()
+                        )
+                        db.add(c)
+                        conciliacoes_dabb[chave] = c
                     db.flush()
-
-                    # A data lida do arquivo (competência do débito) continua valendo para
-                    # localizar a remessa e inferir competências; só a data de caixa
-                    # (data_pagamento, via conciliacao.data_extrato) muda para o mês do
-                    # crédito real, quando informado.
-                    if data_lancamento_override:
-                        c.data_extrato = data_lancamento_override
 
                     remessa_item = _localizar_item_remessa_dabb(db, codigo_dabb, valor, data)
                     if remessa_item:
@@ -8351,17 +8631,22 @@ async def importar_extrato_arquivo(
             "linhas_duplicadas": linhas_duplicadas,
             "linhas_invalidas": linhas_invalidas,
             "total_baixas_automaticas": total_baixas_automaticas,
+            "total_debitado": round(total_debitado, 2),
+            "debitos_recusados": debitos_recusados,
+            "total_a_conferir": total_a_conferir,
             "total_despesas_automaticas": total_despesas_automaticas,
             "total_sem_membro": total_sem_membro,
             "total_codigos_ambiguos": total_codigos_ambiguos,
             "codigos_sem_membro": codigos_sem_membro_lista,
             "codigos_ambiguos": codigos_ambiguos_lista,
-            "diagnostico_dabb": diagnostico_dabb if ext in {".ret", ".rem"} else None,
+            "diagnostico_dabb": diagnostico_dabb if ext == ".ret" else None,
             "meses_importados": meses_importados,
             "meses_lidos": sorted(meses_lidos),
             "registros": importados
         }
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Erro ao importar: {str(e)}")
 

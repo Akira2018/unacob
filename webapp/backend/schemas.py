@@ -148,6 +148,9 @@ class PagamentoCreate(BaseModel):
     # para este pagamento. Quando informado, tem prioridade sobre o cálculo
     # automático de quantidade de meses a partir do valor pago.
     competencias: Optional[List[str]] = None
+    # Confirmação explícita de que o usuário está CORRIGINDO meses já pagos. Sem
+    # ela, lançar sobre um mês pago é recusado (409).
+    substituir_pagos: bool = False
 
 class PagamentoUpdate(BaseModel):
     valor_pago: Optional[float] = None

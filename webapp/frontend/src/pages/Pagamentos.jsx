@@ -144,6 +144,7 @@ function baixarCsvCodigosDabb(filename, items) {
   URL.revokeObjectURL(url);
 }
 
+const AVISO_DATA_CREDITO = 'Informe a data do crédito em conta (linha "CREDITO CONVENIO" do extrato) antes de importar.';
 const DABB_HISTORY_STORAGE_KEY = 'unacob_dabb_import_history';
 
 function sanitizeHistoricoItem(item) {
@@ -205,8 +206,15 @@ export default function Pagamentos() {
       return;
     }
 
+    if (!dataLancamentoRet) {
+      toast.error(AVISO_DATA_CREDITO);
+      e.target.value = '';
+      return;
+    }
+
     const formData = new FormData();
     formData.append('file', file);
+    formData.append('data_lancamento', dataLancamentoRet);
 
     setImportandoBanco(true);
     try {
@@ -289,10 +297,12 @@ export default function Pagamentos() {
     competencias: []
   });
   const [saving, setSaving] = useState(false);
+  // Meses já pagos do associado aberto no modal: { membroId, meses: { 'yyyy-MM': { valor, data } } }
+  const [mesesPagos, setMesesPagos] = useState({ membroId: null, meses: {} });
   const [importandoBanco, setImportandoBanco] = useState(false);
   // Data em que o crédito realmente caiu na conta (pode ser posterior às competências
   // do arquivo RET/REM); usada para lançar o valor total no mês correto do balancete.
-  const [dataLancamentoRet, setDataLancamentoRet] = useState(format(new Date(), 'yyyy-MM-dd'));
+  const [dataLancamentoRet, setDataLancamentoRet] = useState('');
   const [pendenciasConcil, setPendenciasConcil] = useState([]);
   const [carregandoPendencias, setCarregandoPendencias] = useState(false);
   const [confirmandoPendencia, setConfirmandoPendencia] = useState('');
@@ -386,6 +396,8 @@ export default function Pagamentos() {
       codigosSemMembro,
       codigosAmbiguos: codigosAmbiguosLista,
       diagnosticoDabb,
+      totalDebitado: Number(res.data?.total_debitado || 0),
+      debitosRecusados: Array.isArray(res.data?.debitos_recusados) ? res.data.debitos_recusados : [],
     };
 
     setUltimoDiagnosticoDabb(diagnosticoAtual);
@@ -400,6 +412,11 @@ export default function Pagamentos() {
       toast.success(res.data?.mensagem || `${total} lançamento(s) bancário(s) importado(s).`);
     } else {
       toast('Nenhum lançamento novo foi importado.');
+    }
+
+    const aConferir = Number(res.data?.total_a_conferir || 0);
+    if (aConferir > 0) {
+      toast(`${aConferir} crédito(s) ficaram pendentes para conferência: mês já pago ou valor que não fecha.`);
     }
 
     if (baixasAutomaticas > 0 || semMembro > 0 || codigosAmbiguos > 0) {
@@ -478,6 +495,29 @@ export default function Pagamentos() {
       .then(({ data }) => setValoresMensalidade(data || {}))
       .catch(() => setValoresMensalidade({}));
   }, [mes]);
+
+  const membroAbertoId = modal && selected ? selected.membro_id : null;
+  useEffect(() => {
+    if (!membroAbertoId) return undefined;
+    let ativo = true;
+    setMesesPagos({ membroId: membroAbertoId, meses: {} });
+    api.get('/pagamentos', { params: { membro_id: membroAbertoId, status_pagamento: 'pago' } })
+      .then(({ data }) => {
+        if (!ativo) return;
+        const meses = {};
+        (data || []).forEach(p => {
+          meses[p.mes_referencia] = { valor: p.valor_pago, data: p.data_credito_banco || p.data_pagamento };
+        });
+        setMesesPagos({ membroId: membroAbertoId, meses });
+      })
+      // sem a lista o modal só perde o aviso visual; o backend continua bloqueando
+      .catch(() => {});
+    return () => { ativo = false; };
+  }, [membroAbertoId]);
+
+  const marcadosJaPagos = form.competencias
+    .filter(c => mesesPagos.membroId === membroAbertoId && mesesPagos.meses[c])
+    .sort();
 
   // Soma da mensalidade de cada mês marcado (ex.: 2025 a R$ 33,00 + 2026 a R$ 35,00).
   const valorEsperado = useCallback((competencias) => competencias.reduce(
@@ -594,16 +634,36 @@ export default function Pagamentos() {
       && !window.confirm(`Atenção, confira antes de salvar:\n\n- ${alertasPagamento.join('\n- ')}\n\nDeseja salvar mesmo assim?`)) {
       return;
     }
+    const payload = {
+      ...form,
+      valor_pago: valorNormalizado,
+      // string vazia não é uma data válida para o backend: envia null quando não preenchido
+      data_credito_banco: form.data_credito_banco || null,
+      membro_id: selected.membro_id,
+      mes_referencia: mes,
+    };
     setSaving(true);
     try {
-      await api.post('/pagamentos', {
-        ...form,
-        valor_pago: valorNormalizado,
-        // string vazia não é uma data válida para o backend: envia null quando não preenchido
-        data_credito_banco: form.data_credito_banco || null,
-        membro_id: selected.membro_id,
-        mes_referencia: mes,
-      });
+      try {
+        await api.post('/pagamentos', payload);
+      } catch (err) {
+        const detalhe = err.response?.data?.detail;
+        if (err.response?.status !== 409 || detalhe?.codigo !== 'mes_ja_pago') throw err;
+        const lista = detalhe.conflitos
+          .map(c => `- ${c.mes_referencia}: ${fmt(c.valor_pago)} em ${c.data ? formatDateBR(c.data) : 'data não informada'}`)
+          .join('\n');
+        const corrigir = window.confirm(
+          `ATENÇÃO: já existe pagamento gravado para:\n\n${lista}\n\n`
+          + 'Se este é OUTRO depósito, clique em Cancelar e marque o mês correto. '
+          + 'Se continuar, o pagamento acima será APAGADO e o valor sairá do mês em que entrou.\n\n'
+          + 'Clique em OK somente se você está CORRIGINDO esse lançamento.'
+        );
+        if (!corrigir) {
+          toast('Nada foi gravado. Confira os meses marcados.');
+          return;
+        }
+        await api.post('/pagamentos', { ...payload, substituir_pagos: true });
+      }
       toast.success('Pagamento atualizado!');
       closePagamentoModal();
       load();
@@ -658,8 +718,13 @@ export default function Pagamentos() {
     if (!file) return;
 
     const fileName = (file.name || '').toLowerCase();
-    if (!fileName.endsWith('.ret') && !fileName.endsWith('.rem') && !fileName.endsWith('.csv') && !fileName.endsWith('.ofx')) {
-      toast.error('Selecione um arquivo RET, REM, CSV ou OFX');
+    if (!fileName.endsWith('.ret') && !fileName.endsWith('.csv') && !fileName.endsWith('.ofx')) {
+      toast.error('Selecione um arquivo RET, CSV ou OFX. O REM é a cobrança enviada ao banco, não o que foi recebido.');
+      e.target.value = '';
+      return;
+    }
+    if (fileName.endsWith('.ret') && !dataLancamentoRet) {
+      toast.error(AVISO_DATA_CREDITO);
       e.target.value = '';
       return;
     }
@@ -676,7 +741,7 @@ export default function Pagamentos() {
       const res = await api.post('/conciliacao/importar/extrato', formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
       });
-      aplicarResultadoImportacaoDabb(res, file, 'RET/REM');
+      aplicarResultadoImportacaoDabb(res, file, fileName.endsWith('.ret') ? 'RET' : 'Extrato');
     } catch (err) {
       toast.error(getApiErrorMessage(err, 'Erro ao importar arquivo bancário'));
     } finally {
@@ -690,12 +755,12 @@ export default function Pagamentos() {
     {
       key: 'ret-rem',
       titulo: 'Arquivo bancario DABB',
-      formatos: 'RET, REM, CSV ou OFX',
-      descricao: 'Use quando o banco ou sistema exportar arquivo de retorno/remessa para conciliacao automatica.',
+      formatos: 'RET, CSV ou OFX',
+      descricao: 'Use o arquivo de retorno (RET) do débito automático ou o extrato da conta. Débitos recusados pelo banco não são baixados.',
       referencia: 'A baixa sera feita usando os codigos DABB e as datas encontradas no arquivo.',
       observacao: 'Ideal para arquivos de retorno do banco e exportacoes operacionais.',
-      actionLabel: importandoBanco ? 'Importando...' : 'Selecionar RET/REM/CSV/OFX',
-      accept: '.ret,.rem,.csv,.ofx',
+      actionLabel: importandoBanco ? 'Importando...' : 'Selecionar RET/CSV/OFX',
+      accept: '.ret,.csv,.ofx',
       onChange: handleImportBanco,
       buttonClassName: 'btn btn-primary',
     },
@@ -768,7 +833,7 @@ export default function Pagamentos() {
               Escolha o tipo certo de arquivo antes de importar
             </div>
             <div className="payments-guide-description">
-              O sistema identifica automaticamente o mes de cada lancamento pela data presente no arquivo importado. O filtro de mes abaixo serve para abrir o painel, as pendencias e o historico no periodo que voce deseja revisar depois da importacao.
+              No extrato, o mês vem da data de cada lançamento. No débito automático, o arquivo define os meses quitados e a data do crédito define o mês do balancete. O filtro de mes abaixo serve para abrir o painel, as pendencias e o historico no periodo que voce deseja revisar depois da importacao.
             </div>
           </div>
           <div className="payments-guide-panel">
@@ -777,7 +842,7 @@ export default function Pagamentos() {
               {mesReferenciaImportacao}
             </div>
             <div className="payments-guide-panel-note">
-              A importacao usa as datas do arquivo. Este periodo so define o que sera exibido no painel apos o processamento.
+              Este periodo so define o que sera exibido no painel apos o processamento.
             </div>
           </div>
         </div>
@@ -785,9 +850,9 @@ export default function Pagamentos() {
         <div className="payments-guide-steps">
           {[
             '1. Confira o formato do arquivo antes de importar.',
-            '2. O sistema vai ler a data de cada lancamento e definir o mes automaticamente.',
+            '2. Para RET ou PDF do débito automático, informe a data do crédito em conta que está no extrato.',
             '3. Importe o arquivo e aguarde o processamento.',
-            '4. Use o filtro de mes para revisar painel, diagnostico e pendencias.',
+            '4. Confira se o total debitado é igual ao CREDITO CONVENIO do extrato e veja os débitos recusados.',
           ].map((item) => (
             <div key={item} className="payments-guide-step">
               {item}
@@ -810,20 +875,18 @@ export default function Pagamentos() {
 
               <div className="payments-import-option-description">{opcao.descricao}</div>
 
-              {opcao.key === 'ret-rem' && (
-                <div className="form-group" style={{ maxWidth: 220 }}>
-                  <label>Data de lançamento (crédito em conta)</label>
-                  <input
-                    type="date"
-                    className="search-input"
-                    value={dataLancamentoRet}
-                    onChange={e => setDataLancamentoRet(e.target.value)}
-                  />
-                  <small style={{ display: 'block', color: '#666', marginTop: 4 }}>
-                    O arquivo pode trazer competências de meses anteriores (ex.: jul/ago), mas se o crédito só caiu na conta neste mês, informe aqui para o valor total entrar no balancete do mês certo.
-                  </small>
-                </div>
-              )}
+              <div className="form-group" style={{ maxWidth: 260 }}>
+                <label>Data do crédito em conta{opcao.key === 'ret-rem' ? ' (só para RET)' : ''}</label>
+                <input
+                  type="date"
+                  className="search-input"
+                  value={dataLancamentoRet}
+                  onChange={e => setDataLancamentoRet(e.target.value)}
+                />
+                <small style={{ display: 'block', color: '#666', marginTop: 4 }}>
+                  Dia da linha "CREDITO CONVENIO" no extrato. O crédito cai poucos dias depois do débito, quase sempre no mês seguinte, e é esse dia que define o mês do balancete.
+                </small>
+              </div>
 
               <div className="payments-import-option-meta">
                 <div className="payments-import-option-meta-item">
@@ -888,6 +951,30 @@ export default function Pagamentos() {
       </div>
 
       {/* Seção de Conciliação Pendente */}
+      {ultimoDiagnosticoDabb?.totalDebitado > 0 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div>
+            <strong>Total debitado pelo banco: {fmt(ultimoDiagnosticoDabb.totalDebitado)}</strong>
+          </div>
+          <small style={{ color: '#666' }}>
+            Deve ser igual à linha "CREDITO CONVENIO" do extrato. Inclui a taxa bancária e os códigos sem cadastro ativo.
+          </small>
+          {ultimoDiagnosticoDabb.debitosRecusados.length > 0 && (
+            <div style={{ marginTop: 10, color: '#991b1b' }}>
+              <strong>Débitos recusados (continuam em aberto): {ultimoDiagnosticoDabb.debitosRecusados.length}</strong>
+              <ul style={{ margin: '6px 0 0 18px' }}>
+                {ultimoDiagnosticoDabb.debitosRecusados.map((item) => (
+                  <li key={item.codigo_dabb}>
+                    {item.nome || `Código ${item.codigo_dabb}`}: {fmt(item.valor)}, {item.motivo}
+                    {item.baixa_indevida && ' (ATENÇÃO: consta como pago no sistema; corrigir)'}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+        </div>
+      )}
+
       {ultimoDiagnosticoDabb && (ultimoDiagnosticoDabb.codigosSemMembro.length > 0 || ultimoDiagnosticoDabb.codigosAmbiguos.length > 0) && (
         <div className="card payments-diagnostic-card">
           <div className="card-title" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
@@ -1154,6 +1241,14 @@ export default function Pagamentos() {
                                 onChange={() => toggleCompetencia(m)}
                               />
                               {m}
+                              {mesesPagos.membroId === selected.membro_id && mesesPagos.meses[m] && (
+                                <span
+                                  className="badge badge-success"
+                                  title={`${fmt(mesesPagos.meses[m].valor)} em ${formatDateBR(mesesPagos.meses[m].data)}`}
+                                >
+                                  pago
+                                </span>
+                              )}
                             </label>
                           ))}
                         </div>
@@ -1182,6 +1277,13 @@ export default function Pagamentos() {
                   </small>
                 )}
               </div>
+              {marcadosJaPagos.length > 0 && (
+                <div style={{ marginTop: 10, padding: 10, background: '#fdecea', border: '1px solid #e57373', borderRadius: 6, fontSize: 13, color: '#8a1c1c' }}>
+                  <strong>Mês já pago:</strong>{' '}
+                  {marcadosJaPagos.map(c => `${c} (${fmt(mesesPagos.meses[c].valor)} em ${formatDateBR(mesesPagos.meses[c].data)})`).join(', ')}.
+                  {' '}Se este é outro depósito, desmarque e escolha o mês correto. Altere só para corrigir o lançamento existente.
+                </div>
+              )}
               {alertasPagamento.length > 0 && (
                 <div style={{ marginTop: 10, padding: 10, background: '#fff8e1', border: '1px solid #f0c36d', borderRadius: 6, fontSize: 13 }}>
                   <strong>Confira antes de salvar:</strong>
