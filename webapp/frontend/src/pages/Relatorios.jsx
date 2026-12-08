@@ -43,6 +43,8 @@ export default function Relatorios() {
 
   const [busca, setBusca] = useState('');
   const [mes, setMes] = useState(format(new Date(), 'yyyy-MM'));
+  const [mesManuais, setMesManuais] = useState(format(new Date(), 'yyyy-MM'));
+  const [anoQuadro, setAnoQuadro] = useState(new Date().getFullYear());
   const [mesAniv, setMesAniv] = useState(new Date().getMonth() + 1);
   const [statusMembro, setStatusMembro] = useState('');
   const [festas, setFestas] = useState([]);
@@ -113,6 +115,44 @@ export default function Relatorios() {
           <optgroup label="Visao Mensal Especifica">
             {getMeses().map((m) => <option key={m} value={m}>{m}</option>)}
           </optgroup>
+        </select>
+      ),
+    },
+    {
+      key: 'pagamentos_manuais',
+      icon: <Wallet size={24} />,
+      title: 'Mensalidades Recebidas sem Débito Automático',
+      desc: 'Valor total de cada depósito no mês em que entrou no caixa, sem dividir pelos meses quitados. No ano completo, traz um resumo e uma aba por mês',
+      color: '#0f766e',
+      isFinance: true,
+      action: () => download(
+        'pagamentos_manuais',
+        '/relatorios/pagamentos-manuais',
+        `mensalidades_sem_debito_automatico_${mesManuais}.xlsx`,
+        { mes_referencia: mesManuais }
+      ),
+      extra: (
+        <select className="search-input" value={mesManuais} onChange={(e) => setMesManuais(e.target.value)} style={{ width: '100%' }}>
+          <optgroup label="Ano completo">
+            {[0, 1].map((n) => new Date().getFullYear() - n).map((ano) => <option key={ano} value={`${ano}-anual`}>Ano {ano}</option>)}
+          </optgroup>
+          <optgroup label="Um mês">
+            {getMeses().map((m) => <option key={m} value={m}>{m}</option>)}
+          </optgroup>
+        </select>
+      ),
+    },
+    {
+      key: 'pagamentos_quadro',
+      icon: <FileSpreadsheet size={24} />,
+      title: 'Quadro de Mensalidades Pagas no Ano',
+      desc: 'Nome, CPF e os 12 meses: X para mês pago (depósito ou débito automático) e vazio para não pago',
+      color: '#4338ca',
+      isFinance: true,
+      action: () => download('pagamentos_quadro', '/relatorios/pagamentos-quadro', `quadro_mensalidades_pagas_${anoQuadro}.xlsx`, { ano: anoQuadro }),
+      extra: (
+        <select className="search-input" value={anoQuadro} onChange={(e) => setAnoQuadro(parseInt(e.target.value, 10))} style={{ width: '100%' }}>
+          {getAnos().map((ano) => <option key={ano} value={ano}>{ano}</option>)}
         </select>
       ),
     },

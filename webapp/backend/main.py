@@ -9766,6 +9766,213 @@ def _formatar_mes_referencia_extenso(mes_ref: str) -> str:
         return mes_ref
 
 
+def _pagamento_veio_do_debito_automatico(pagamento: models.Pagamento) -> bool:
+    """Baixa do débito automático (RET/PDF do banco). A forma "debito_automatico" sozinha
+    também marca depósito achado no extrato OFX, que não é débito automático."""
+    return (
+        pagamento.forma_pagamento == "debito_automatico_bimestral"
+        or "codigo_dabb" in (pagamento.observacoes or "")
+    )
+
+
+def _depositos_manuais_do_mes(db: Session, mes_referencia: str) -> list[dict]:
+    """Um item por depósito (associado + data + tesouraria/banco), com o valor inteiro,
+    mesmo que tenha quitado vários meses. Sem débito automático, em regime de caixa."""
+    grupos = defaultdict(list)
+    for p in _pagamentos_recebidos_no_mes(db, mes_referencia):
+        if not _pagamento_veio_do_debito_automatico(p):
+            grupos[(p.membro_id, p.data_credito_banco or p.data_pagamento, p.forma_pagamento == "dinheiro")].append(p)
+
+    ids = {chave[0] for chave in grupos}
+    membros = {m.id: m for m in db.query(models.Membro).filter(models.Membro.id.in_(ids))} if ids else {}
+
+    depositos = []
+    for (membro_id, data_caixa, em_dinheiro), pagamentos in grupos.items():
+        total = round(sum(float(p.valor_pago or 0) for p in pagamentos), 2)
+        # O valor digitado fica nas observações quando cobre vários meses. Se a soma não
+        # fecha mais com ele, algum desses meses foi substituído ou alterado depois.
+        digitados = {}
+        avulsos = 0.0
+        for p in pagamentos:
+            achados = list(re.finditer(r"Pagamento acumulado de R\$ (\d+\.\d{2}) referente a [^\n]*", p.observacoes or ""))
+            if achados:
+                digitados[achados[-1].group(0)] = float(achados[-1].group(1))
+            else:
+                avulsos += float(p.valor_pago or 0)
+        digitado = round(sum(digitados.values()), 2)
+        # Avulso no mesmo dia pode ser outro depósito ou a parte que faltava, relançada.
+        fecha = any(abs(total - v) < 0.01 for v in (digitado, digitado + avulsos))
+        membro = membros.get(membro_id)
+        depositos.append({
+            "data": data_caixa,
+            "nome": (membro.nome_completo if membro else None) or "(sem associado)",
+            "cpf": _formatar_cpf_relatorio(membro.cpf if membro else None),
+            "tesouraria": total if em_dinheiro else 0.0,
+            "banco": 0.0 if em_dinheiro else total,
+            "total": total,
+            "conferir": (
+                "" if fecha
+                else f"Foi digitado R$ {digitado + avulsos:.2f}".replace(".", ",") + "; algum mês foi alterado depois"
+            ),
+        })
+    return sorted(depositos, key=lambda d: (d["data"] or date.min, _normalizar_chave_alfabetica(d["nome"])))
+
+
+def _formatar_cpf_relatorio(cpf: Optional[str]) -> str:
+    digitos = re.sub(r"\D", "", cpf or "")
+    if len(digitos) != 11:
+        return cpf or ""
+    return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:9]}-{digitos[9:]}"
+
+
+def _excel_titulo_relatorio(ws, titulo: str, subtitulo: str, ultima_coluna: int):
+    letra = get_column_letter(ultima_coluna)
+    ws.merge_cells(f"A1:{letra}1")
+    ws["A1"] = titulo
+    ws["A1"].font = Font(bold=True, color="FFFFFF", size=14)
+    ws["A1"].fill = PatternFill("solid", fgColor="1E3A5F")
+    ws["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws.merge_cells(f"A2:{letra}2")
+    ws["A2"] = subtitulo
+    ws["A2"].font = Font(italic=True, size=9, color="555555")
+    ws["A2"].alignment = Alignment(horizontal="center")
+
+
+def _excel_tabela_relatorio(ws, cabecalhos: list[str], linhas: list[list], totais: list, larguras: list[int],
+                            colunas_valor=(), colunas_centro=(), paisagem: bool = False):
+    """Tabela a partir da linha 3, com linha de total e pronta para imprimir."""
+    for col, texto in enumerate(cabecalhos, 1):
+        _excel_header_style(ws.cell(row=3, column=col, value=texto))
+        ws.column_dimensions[get_column_letter(col)].width = larguras[col - 1]
+    for row, valores in enumerate([*linhas, totais], 4):
+        for col, valor in enumerate(valores, 1):
+            if isinstance(valor, date):
+                _excel_set_date_cell(ws, row, col, valor)
+                continue
+            cell = ws.cell(row=row, column=col, value=valor)
+            if col in colunas_valor:
+                cell.number_format = 'R$ #,##0.00'
+                cell.alignment = Alignment(horizontal="right")
+            elif col in colunas_centro:
+                cell.alignment = Alignment(horizontal="center")
+    linha_total = 4 + len(linhas)
+    _excel_apply_zebra(ws, 4, linha_total - 1, 1, len(cabecalhos))
+    for col in range(1, len(cabecalhos) + 1):
+        ws.cell(row=linha_total, column=col).font = Font(bold=True)
+        ws.cell(row=linha_total, column=col).fill = PatternFill("solid", fgColor="E2E8F0")
+    _excel_apply_borders(ws, 3, linha_total, 1, len(cabecalhos))
+    ws.page_setup.orientation = "landscape" if paisagem else "portrait"
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.page_setup.fitToHeight = 0
+    ws.sheet_properties.pageSetUpPr = openpyxl.worksheet.properties.PageSetupProperties(fitToPage=True)
+    ws.print_title_rows = "1:3"
+
+
+def _excel_resposta(wb, nome_arquivo: str):
+    buf = io.BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return StreamingResponse(
+        buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={nome_arquivo}"}
+    )
+
+
+# Os dois caminhos começam com /api/relatorios/pagamentos: herdam a restrição de FINANCE_REPORT_PREFIXES.
+@app.get("/api/relatorios/pagamentos-manuais")
+def exportar_pagamentos_manuais(
+    mes_referencia: str,
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user)
+):
+    """Depósitos de mensalidade sem o débito automático. `YYYY-MM` ou `YYYY-anual`
+    (resumo do ano e uma aba por mês)."""
+    anual = mes_referencia.endswith("-anual")
+    if anual:
+        ano, _ = _parse_mes_referencia_or_400(mes_referencia.replace("-anual", "-01"))
+        meses = [f"{ano}-{n:02d}" for n in range(1, 13)]
+    else:
+        _parse_mes_referencia_or_400(mes_referencia)
+        meses = [mes_referencia]
+
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    subtitulo = "Valor total de cada depósito, no mês em que entrou no caixa. Não inclui débito automático."
+    resumo = wb.create_sheet("Resumo") if anual else None
+    linhas_resumo = []
+    for mes in meses:
+        depositos = _depositos_manuais_do_mes(db, mes)
+        somas = [round(sum(d[c] for d in depositos), 2) for c in ("tesouraria", "banco", "total")]
+        linhas_resumo.append([_formatar_mes_referencia_extenso(mes).capitalize(), len(depositos), *somas])
+        ws = wb.create_sheet(_formatar_mes_referencia_compacto(mes).replace("/", "-"))
+        _excel_titulo_relatorio(
+            ws, f"MENSALIDADES RECEBIDAS SEM DÉBITO AUTOMÁTICO - {_formatar_mes_referencia_extenso(mes).upper()}",
+            subtitulo, 8)
+        _excel_tabela_relatorio(
+            ws, ["Ordem", "Data", "Associado", "CPF", "Tesouraria", "Banco", "Total depositado", "Conferir"],
+            [[n, d["data"], d["nome"], d["cpf"], d["tesouraria"] or None, d["banco"] or None, d["total"], d["conferir"]]
+             for n, d in enumerate(depositos, 1)],
+            [None, None, f"TOTAL ({len(depositos)} depósitos)", None, *somas, None],
+            [8, 12, 42, 17, 15, 15, 18, 52], colunas_valor=(5, 6, 7), colunas_centro=(1, 4), paisagem=True)
+        ws.freeze_panes = "A4"
+
+    if anual:
+        _excel_titulo_relatorio(resumo, f"MENSALIDADES RECEBIDAS SEM DÉBITO AUTOMÁTICO - {ano}", subtitulo, 5)
+        _excel_tabela_relatorio(
+            resumo, ["Mês", "Depósitos", "Tesouraria", "Banco", "Total depositado"], linhas_resumo,
+            ["TOTAL", *[round(sum(linha[c] for linha in linhas_resumo), 2) for c in range(1, 5)]],
+            [26, 14, 20, 20, 22], colunas_valor=(3, 4, 5), colunas_centro=(2,))
+    return _excel_resposta(wb, f"mensalidades_sem_debito_automatico_{mes_referencia}.xlsx")
+
+
+@app.get("/api/relatorios/pagamentos-quadro")
+def exportar_quadro_meses_pagos(
+    ano: int = Query(..., ge=2000, le=2100),
+    db: Session = Depends(get_db),
+    current_user=Depends(get_current_user)
+):
+    """Quadro do ano por competência: X = mês pago (por qualquer forma), vazio = não pago.
+    Traz os ativos e quem saiu mas tem mês pago no ano."""
+    pagos = defaultdict(set)
+    for membro_id, mes in db.query(models.Pagamento.membro_id, models.Pagamento.mes_referencia).filter(
+        models.Pagamento.status_pagamento == "pago", models.Pagamento.mes_referencia.like(f"{ano}-%")
+    ):
+        pagos[membro_id].add(mes)
+
+    meses = [f"{ano}-{n:02d}" for n in range(1, 13)]
+    linhas = []
+    for m in _ordenar_membros_por_nome(db.query(models.Membro).all()):
+        if m.status != "ativo" and not pagos.get(m.id):
+            continue
+        marcas = ["X" if mes in pagos[m.id] else None for mes in meses]
+        linhas.append([len(linhas) + 1, m.nome_completo, _formatar_cpf_relatorio(m.cpf), *marcas,
+                       marcas.count("X"), (m.status or "").capitalize()])
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"Meses pagos {ano}"
+    _excel_titulo_relatorio(
+        ws, f"QUADRO DE MENSALIDADES PAGAS - {ano}",
+        "X = mensalidade do mês paga (depósito ou débito automático). Vazio = não paga.", 17)
+    _excel_tabela_relatorio(
+        ws, ["Ordem", "Associado", "CPF", "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out",
+             "Nov", "Dez", "Meses pagos", "Situação"],
+        linhas,
+        [None, "TOTAL DE PAGANTES NO MÊS", None,
+         *[sum(1 for linha in linhas if linha[c]) for c in range(3, 15)], sum(linha[15] for linha in linhas), None],
+        [8, 42, 17, *[6] * 12, 13, 12], colunas_centro=(1, 3, *range(4, 18)), paisagem=True)
+    verde = PatternFill("solid", fgColor="C6EFCE")
+    for row in ws.iter_rows(min_row=4, max_row=3 + len(linhas), min_col=4, max_col=15):
+        for cell in row:
+            if cell.value:
+                cell.fill = verde
+                cell.font = Font(bold=True)
+    ws.freeze_panes = "D4"
+    if linhas:
+        ws.auto_filter.ref = f"A3:Q{3 + len(linhas)}"
+    return _excel_resposta(wb, f"quadro_mensalidades_pagas_{ano}.xlsx")
+
+
 @app.get("/api/relatorios/devedores")
 def exportar_devedores(
     mes_referencia: Optional[str] = None,
