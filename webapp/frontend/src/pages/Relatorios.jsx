@@ -45,6 +45,7 @@ export default function Relatorios() {
   const [mes, setMes] = useState(format(new Date(), 'yyyy-MM'));
   const [mesManuais, setMesManuais] = useState(format(new Date(), 'yyyy-MM'));
   const [anoQuadro, setAnoQuadro] = useState(new Date().getFullYear());
+  const [situacaoQuadro, setSituacaoQuadro] = useState('todos');
   const [mesAniv, setMesAniv] = useState(new Date().getMonth() + 1);
   const [statusMembro, setStatusMembro] = useState('');
   const [festas, setFestas] = useState([]);
@@ -146,14 +147,26 @@ export default function Relatorios() {
       key: 'pagamentos_quadro',
       icon: <FileSpreadsheet size={24} />,
       title: 'Quadro de Mensalidades Pagas no Ano',
-      desc: 'Nome, CPF e os 12 meses: X para mês pago (depósito ou débito automático) e vazio para não pago',
+      desc: 'Nome, CPF e os 12 meses: X para mês pago (depósito ou débito automático) e vazio para não pago. Inativos aparecem com os meses que pagaram antes de sair',
       color: '#4338ca',
       isFinance: true,
-      action: () => download('pagamentos_quadro', '/relatorios/pagamentos-quadro', `quadro_mensalidades_pagas_${anoQuadro}.xlsx`, { ano: anoQuadro }),
+      action: () => download(
+        'pagamentos_quadro',
+        '/relatorios/pagamentos-quadro',
+        `quadro_mensalidades_pagas_${anoQuadro}${situacaoQuadro === 'todos' ? '' : `_${situacaoQuadro}`}.xlsx`,
+        { ano: anoQuadro, situacao: situacaoQuadro }
+      ),
       extra: (
-        <select className="search-input" value={anoQuadro} onChange={(e) => setAnoQuadro(parseInt(e.target.value, 10))} style={{ width: '100%' }}>
-          {getAnos().map((ano) => <option key={ano} value={ano}>{ano}</option>)}
-        </select>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <select className="search-input" value={anoQuadro} onChange={(e) => setAnoQuadro(parseInt(e.target.value, 10))} style={{ flex: 1 }}>
+            {getAnos().map((ano) => <option key={ano} value={ano}>{ano}</option>)}
+          </select>
+          <select className="search-input" value={situacaoQuadro} onChange={(e) => setSituacaoQuadro(e.target.value)} style={{ flex: 1 }}>
+            <option value="todos">Ativos e inativos</option>
+            <option value="ativos">Só ativos</option>
+            <option value="inativos">Só inativos</option>
+          </select>
+        </div>
       ),
     },
     {

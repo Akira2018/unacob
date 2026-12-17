@@ -472,17 +472,19 @@ export default function Pagamentos() {
   const openPagamento = (item) => {
     resetReciboState();
     setSelected(item);
-    const valorExistente = item.valor_pago;
-    const valorPadrao = item.pagamento_id ? (valorExistente ?? '') : (item.valor_mensalidade || '');
+    // O modal sempre abre um NOVO depósito. Se o mês do painel já está pago, não
+    // traz os dados do lançamento anterior nem marca esse mês: o associado pode ter
+    // pago duas vezes no mesmo mês (ex.: dia 1 o mês passado e dia 30 o atual).
+    // Para corrigir um lançamento, basta marcar o mês: o sistema pergunta antes.
+    const jaPago = item.status === 'pago';
     setForm({
-      // usa ?? em vez de || para não trocar um valor 0 (pagamento zerado) pela mensalidade padrão
-      valor_pago: valorPadrao !== '' && valorPadrao !== null && valorPadrao !== undefined ? formatMoedaBR(valorPadrao) : '',
-      data_pagamento: item.data_pagamento || format(new Date(), 'yyyy-MM-dd'),
-      data_credito_banco: item.data_credito_banco || '',
-      status_pagamento: item.status === 'pago' ? 'pago' : 'pendente',
+      valor_pago: item.valor_mensalidade ? formatMoedaBR(item.valor_mensalidade) : '',
+      data_pagamento: format(new Date(), 'yyyy-MM-dd'),
+      data_credito_banco: '',
+      status_pagamento: 'pago',
       forma_pagamento: 'transferencia',
-      observacoes: item.observacoes || '',
-      competencias: [mes]
+      observacoes: '',
+      competencias: jaPago ? [] : [mes]
     });
     setModal(true);
   };
@@ -506,7 +508,12 @@ export default function Pagamentos() {
         if (!ativo) return;
         const meses = {};
         (data || []).forEach(p => {
-          meses[p.mes_referencia] = { valor: p.valor_pago, data: p.data_credito_banco || p.data_pagamento };
+          // um mês pode ter mais de um depósito (complemento): soma os valores
+          const atual = meses[p.mes_referencia];
+          const dataP = p.data_credito_banco || p.data_pagamento;
+          meses[p.mes_referencia] = atual
+            ? { valor: Number(atual.valor || 0) + Number(p.valor_pago || 0), data: [atual.data, dataP].filter(Boolean).join(' e ') }
+            : { valor: p.valor_pago, data: dataP };
         });
         setMesesPagos({ membroId: membroAbertoId, meses });
       })
@@ -652,17 +659,26 @@ export default function Pagamentos() {
         const lista = detalhe.conflitos
           .map(c => `- ${c.mes_referencia}: ${fmt(c.valor_pago)} em ${c.data ? formatDateBR(c.data) : 'data não informada'}`)
           .join('\n');
-        const corrigir = window.confirm(
-          `ATENÇÃO: já existe pagamento gravado para:\n\n${lista}\n\n`
-          + 'Se este é OUTRO depósito, clique em Cancelar e marque o mês correto. '
-          + 'Se continuar, o pagamento acima será APAGADO e o valor sairá do mês em que entrou.\n\n'
-          + 'Clique em OK somente se você está CORRIGINDO esse lançamento.'
+        const complemento = window.confirm(
+          `Já existe pagamento gravado para:\n\n${lista}\n\n`
+          + 'Este valor é OUTRO DEPÓSITO para o mesmo mês (ex.: diferença paga depois)?\n\n'
+          + 'OK = gravar como depósito a mais, sem apagar o anterior.\n'
+          + 'Cancelar = ver outras opções.'
         );
-        if (!corrigir) {
-          toast('Nada foi gravado. Confira os meses marcados.');
-          return;
+        if (complemento) {
+          await api.post('/pagamentos', { ...payload, complemento: true });
+        } else {
+          const corrigir = window.confirm(
+            'Deseja CORRIGIR o lançamento existente?\n\n'
+            + 'O pagamento acima será APAGADO e substituído por este, e o valor antigo sairá do mês em que entrou.\n\n'
+            + 'Se o associado pagou outro mês, clique em Cancelar e marque o mês correto.'
+          );
+          if (!corrigir) {
+            toast('Nada foi gravado. Confira os meses marcados.');
+            return;
+          }
+          await api.post('/pagamentos', { ...payload, substituir_pagos: true });
         }
-        await api.post('/pagamentos', { ...payload, substituir_pagos: true });
       }
       toast.success('Pagamento atualizado!');
       closePagamentoModal();
@@ -1147,7 +1163,7 @@ export default function Pagamentos() {
                     <td>{fmt(item.valor_mensalidade)}</td>
                     <td>{item.valor_pago ? fmt(item.valor_pago) : '-'}</td>
                     <td><span className={`badge ${item.status === 'pago' ? 'badge-success' : 'badge-danger'}`}>{item.status}</span></td>
-                    <td><button className="btn btn-xs btn-primary" onClick={() => openPagamento(item)}>Editar</button></td>
+                    <td><button className="btn btn-xs btn-primary" onClick={() => openPagamento(item)}>Lançar</button></td>
                   </tr>
                 ))}
               </tbody>
@@ -1281,7 +1297,13 @@ export default function Pagamentos() {
                 <div style={{ marginTop: 10, padding: 10, background: '#fdecea', border: '1px solid #e57373', borderRadius: 6, fontSize: 13, color: '#8a1c1c' }}>
                   <strong>Mês já pago:</strong>{' '}
                   {marcadosJaPagos.map(c => `${c} (${fmt(mesesPagos.meses[c].valor)} em ${formatDateBR(mesesPagos.meses[c].data)})`).join(', ')}.
-                  {' '}Se este é outro depósito, desmarque e escolha o mês correto. Altere só para corrigir o lançamento existente.
+                  {' '}Se o associado pagou outro mês, desmarque e escolha o mês correto. Ao salvar, o sistema pergunta se é um depósito a mais (complemento) ou uma correção.
+                </div>
+              )}
+              {selected?.status === 'pago' && form.competencias.length === 0 && (
+                <div style={{ marginTop: 10, padding: 10, background: '#e8f1fb', border: '1px solid #90b4dc', borderRadius: 6, fontSize: 13 }}>
+                  A mensalidade de {mes} já está paga ({fmt(selected.valor_pago)}). Este é um NOVO depósito:
+                  informe a data e marque os meses que ele quita.
                 </div>
               )}
               {alertasPagamento.length > 0 && (

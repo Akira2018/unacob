@@ -171,7 +171,7 @@ class PlanoConta(Base):
     __tablename__ = "plano_contas"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
-    codigo: Mapped[str | None] = mapped_column(String(20), unique=True, index=True)
+    codigo: Mapped[str | None] = mapped_column(String(20), index=True)  # único por (codigo, tipo)
     nome: Mapped[str | None] = mapped_column(String(255))
     tipo: Mapped[str | None] = mapped_column(String(10), index=True)  # entrada, saida
     ordem: Mapped[int | None] = mapped_column(Integer, default=0)

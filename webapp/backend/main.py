@@ -362,6 +362,13 @@ def _ensure_financeiro_columns_and_seed_contas():
         _ensure_column("conciliacoes", "outra_renda_id", "VARCHAR(36)")
         _ensure_column("pagamentos", "data_credito_banco", "DATE")
 
+        # A mesma conta (código) pode existir como entrada E como saída: o índice
+        # único antigo era só pelo código. Passa a ser único por (código, tipo).
+        indices = conn.execute(text("PRAGMA index_list('plano_contas')")).fetchall()
+        if any(row[1] == "ix_plano_contas_codigo" and row[2] for row in indices):
+            conn.execute(text("DROP INDEX ix_plano_contas_codigo"))
+            conn.execute(text("CREATE INDEX ix_plano_contas_codigo ON plano_contas (codigo)"))
+
     from database import SessionLocal
     db = SessionLocal()
     try:
@@ -447,9 +454,12 @@ def _ensure_financeiro_columns_and_seed_contas():
             tipo_norm = _normalizar_tipo_conta_seed(conta.tipo)
             conta.tipo = tipo_norm or _tipo_conta_por_codigo(codigo_norm)
 
-            principal = existentes.get(codigo_norm)
+            # Duplicata = mesmo código E mesmo tipo; entrada e saída com o mesmo
+            # código são contas diferentes e convivem.
+            chave = (codigo_norm, conta.tipo)
+            principal = existentes.get(chave)
             if not principal:
-                existentes[codigo_norm] = conta
+                existentes[chave] = conta
                 continue
 
             db.query(models.Despesa).filter(models.Despesa.conta_id == conta.id).update(
@@ -472,19 +482,16 @@ def _ensure_financeiro_columns_and_seed_contas():
 
         for conta in existentes.values():
             padrao = PLANO_CONTAS_PADRAO_POR_CODIGO.get(conta.codigo)
-            if padrao:
+            if padrao and padrao["tipo"] == conta.tipo:
                 conta.nome = padrao["nome"]
-                conta.tipo = padrao["tipo"]
                 conta.ordem = padrao["ordem"]
-            else:
-                conta.tipo = _normalizar_tipo_conta_seed(conta.tipo) or _tipo_conta_por_codigo(conta.codigo)
 
             if conta.ativo is None:
                 conta.ativo = True
             conta.updated_at = datetime.utcnow()
 
         for conta in PLANO_CONTAS_PADRAO:
-            atual = existentes.get(conta["codigo"])
+            atual = existentes.get((conta["codigo"], conta["tipo"]))
             if atual:
                 atual.nome = conta["nome"]
                 atual.tipo = conta["tipo"]
@@ -1951,8 +1958,9 @@ def _pagamentos_recebidos_no_mes(db: Session, mes_referencia: str):
     soma todas essas parcelas no mês do recebimento.
 
     Quando `data_pagamento` é nulo (lançamento manual antigo), cai para
-    `mes_referencia`. Dedup defensivo por (membro, competência), mantendo o
-    registro mais recente, para não contar em dobro parcelas duplicadas.
+    `mes_referencia`. Cada registro é um depósito e conta: o mesmo mês pode ter
+    mais de um lançamento (complemento), e o saldo acumulado
+    (`_total_pagamentos_recebidos_antes_do_mes`) também soma todos.
     Para telas operacionais (quem precisa pagar agora) continue usando
     `_pagamentos_pagos_membros_ativos_no_mes` / `_pagamentos_pagos_no_mes`."""
     ano, mes = _parse_mes_referencia_or_400(mes_referencia)
@@ -1973,19 +1981,7 @@ def _pagamentos_recebidos_no_mes(db: Session, mes_referencia: str):
             & (models.Pagamento.mes_referencia == mes_referencia),
         ),
     ).all()
-
-    melhor_por_chave: dict = {}
-    for pagamento in rows:
-        chave = (pagamento.membro_id, pagamento.mes_referencia)
-        atual = melhor_por_chave.get(chave)
-        if atual is None:
-            melhor_por_chave[chave] = pagamento
-            continue
-        dt_novo = pagamento.updated_at or pagamento.created_at or datetime.min
-        dt_atual = atual.updated_at or atual.created_at or datetime.min
-        if dt_novo >= dt_atual:
-            melhor_por_chave[chave] = pagamento
-    return list(melhor_por_chave.values())
+    return rows
 
 
 def _total_pagamentos_recebidos_antes_do_mes(db: Session, mes_referencia: str) -> float:
@@ -2910,6 +2906,11 @@ def painel_pagamentos(
 
     membros = q.all()
     pagamentos = _pagamentos_por_membro_no_mes(db, mes_referencia)
+    total_pago_mes = defaultdict(float)
+    for membro_id, valor in db.query(models.Pagamento.membro_id, models.Pagamento.valor_pago).filter(
+        models.Pagamento.mes_referencia == mes_referencia, models.Pagamento.status_pagamento == "pago"
+    ):
+        total_pago_mes[membro_id] += float(valor or 0)
     # Mensalidade base = valor configurado na tela Remessa DABB ("Valor mensal por
     # associado"), respeitando o histórico de reajustes para a competência.
     valor_mensalidade_mes = _get_dabb_valor_mensal_padrao_para_mes(db, mes_referencia)
@@ -2923,10 +2924,12 @@ def painel_pagamentos(
             "cpf_mascarado": _mascarar_cpf(m.cpf),
             "valor_mensalidade": valor_mensalidade_mes,
             "pagamento_id": p.id if p else None,
-            "valor_pago": float(p.valor_pago) if p and p.valor_pago else 0,
+            "valor_pago": round(total_pago_mes[m.id], 2) if total_pago_mes.get(m.id) else (
+                float(p.valor_pago) if p and p.valor_pago else 0
+            ),
             "data_pagamento": str(p.data_pagamento) if p and p.data_pagamento else None,
             "data_credito_banco": str(p.data_credito_banco) if p and p.data_credito_banco else None,
-            "status": p.status_pagamento if p else "pendente",
+            "status": "pago" if total_pago_mes.get(m.id) else (p.status_pagamento if p else "pendente"),
             "forma_pagamento": p.forma_pagamento if p else None,
         })
     return result
@@ -3642,6 +3645,9 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
     else:
         competencias = []
 
+    if req.complemento:
+        return _gravar_complemento(db, req, membro, competencias_informadas or [req.mes_referencia], valor_pago)
+
     if competencias:
         valores_competencias, _excedente = _ratear_valor_dabb_por_competencias(
             valor_total=valor_pago,
@@ -3684,6 +3690,13 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
                 db.add(pag)
                 db.flush()
             else:
+                # Corrigindo: o mês passa a ter só este lançamento (some o
+                # complemento antigo, senão o valor contaria duas vezes).
+                db.query(models.Pagamento).filter(
+                    models.Pagamento.membro_id == req.membro_id,
+                    models.Pagamento.mes_referencia == competencia,
+                    models.Pagamento.id != pag.id,
+                ).delete(synchronize_session=False)
                 pag.valor_pago = valores_competencias[idx]
                 pag.data_pagamento = req.data_pagamento or date.today()
                 # Sempre a data informada agora (mesmo vazia): herdar o crédito do
@@ -3710,7 +3723,7 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         models.Pagamento.mes_referencia == req.mes_referencia
     ).first()
     if existing:
-        for k, v in req.dict(exclude_none=True, exclude={"competencias", "substituir_pagos"}).items():
+        for k, v in req.dict(exclude_none=True, exclude={"competencias", "substituir_pagos", "complemento"}).items():
             setattr(existing, k, v)
         existing.data_credito_banco = req.data_credito_banco
         if historicos.get(req.mes_referencia):
@@ -3725,13 +3738,55 @@ def create_pagamento(req: schemas.PagamentoCreate, db: Session = Depends(get_db)
         id=str(uuid.uuid4()),
         created_at=datetime.utcnow(),
         updated_at=datetime.utcnow(),
-        **req.dict(exclude={"competencias", "substituir_pagos"})
+        **req.dict(exclude={"competencias", "substituir_pagos", "complemento"})
     )
     db.add(p)
     db.commit()
     db.refresh(p)
     _register_transaction(db, p, current_user.id)
     return p
+
+
+def _gravar_complemento(db: Session, req: schemas.PagamentoCreate, membro: models.Membro,
+                        competencias: list[str], valor_pago: float) -> models.Pagamento:
+    """Outro depósito para mês(es) que já podem ter pagamento: cria lançamentos
+    novos, com a própria data, sem tocar nos existentes."""
+    if (req.status_pagamento or "pago") != "pago" or valor_pago <= 0:
+        raise HTTPException(status_code=400, detail="Complemento precisa de valor pago maior que zero")
+    competencias = sorted(set(competencias))
+    valores, _ = _ratear_valor_dabb_por_competencias(
+        valor_total=valor_pago,
+        competencias=competencias,
+        valor_mensalidade=_valor_mensalidade_dabb_membro(db, membro, competencias[0]),
+        taxa_bancaria=0.0,
+        valores_mensalidade=[_get_dabb_valor_mensal_padrao_para_mes(db, c) for c in competencias],
+    )
+    nota = f"Complemento (outro depósito) de R$ {valor_pago:.2f}"
+    if len(competencias) > 1:
+        nota += f" referente a {len(competencias)} meses ({', '.join(competencias)})"
+    obs = f"{req.observacoes}\n{nota}".strip() if req.observacoes else nota
+    agora = datetime.utcnow()
+    criados = []
+    for competencia, valor in zip(competencias, valores):
+        pag = models.Pagamento(
+            id=str(uuid.uuid4()),
+            membro_id=req.membro_id,
+            valor_pago=valor,
+            mes_referencia=competencia,
+            data_pagamento=req.data_pagamento or date.today(),
+            data_credito_banco=req.data_credito_banco,
+            status_pagamento="pago",
+            forma_pagamento=req.forma_pagamento or "dinheiro",
+            comprovante=req.comprovante,
+            observacoes=obs,
+            created_at=agora,
+            updated_at=agora,
+        )
+        db.add(pag)
+        criados.append(pag)
+    db.commit()
+    db.refresh(criados[-1])
+    return criados[-1]
 
 
 def _register_transaction(db, pagamento, user_id):
@@ -3973,9 +4028,11 @@ def create_conta(req: schemas.PlanoContaCreate, db: Session = Depends(get_db), c
         raise HTTPException(status_code=400, detail="Nome é obrigatório")
 
     tipo = _validar_tipo_conta(req.tipo)
-    existe_codigo = db.query(models.PlanoConta).filter(models.PlanoConta.codigo == codigo).first()
+    existe_codigo = db.query(models.PlanoConta).filter(
+        models.PlanoConta.codigo == codigo, models.PlanoConta.tipo == tipo
+    ).first()
     if existe_codigo:
-        raise HTTPException(status_code=400, detail="Já existe uma conta com este código")
+        raise HTTPException(status_code=400, detail=f"Já existe uma conta de {tipo} com este código")
 
     conta = models.PlanoConta(
         id=str(uuid.uuid4()),
@@ -3999,17 +4056,20 @@ def update_conta(conta_id: str, req: schemas.PlanoContaUpdate, db: Session = Dep
     if not conta:
         raise HTTPException(status_code=404, detail="Conta não encontrada")
 
+    novo_codigo = conta.codigo
     if req.codigo is not None:
         novo_codigo = req.codigo.strip()
         if not novo_codigo:
             raise HTTPException(status_code=400, detail="Código é obrigatório")
-        existe_codigo = db.query(models.PlanoConta).filter(
-            models.PlanoConta.codigo == novo_codigo,
-            models.PlanoConta.id != conta_id
-        ).first()
-        if existe_codigo:
-            raise HTTPException(status_code=400, detail="Já existe uma conta com este código")
-        conta.codigo = novo_codigo
+    novo_tipo = _validar_tipo_conta(req.tipo) if req.tipo is not None else conta.tipo
+    existe_codigo = db.query(models.PlanoConta).filter(
+        models.PlanoConta.codigo == novo_codigo,
+        models.PlanoConta.tipo == novo_tipo,
+        models.PlanoConta.id != conta_id
+    ).first()
+    if existe_codigo:
+        raise HTTPException(status_code=400, detail=f"Já existe uma conta de {novo_tipo} com este código")
+    conta.codigo = novo_codigo
 
     if req.nome is not None:
         novo_nome = req.nome.strip()
@@ -4017,8 +4077,7 @@ def update_conta(conta_id: str, req: schemas.PlanoContaUpdate, db: Session = Dep
             raise HTTPException(status_code=400, detail="Nome é obrigatório")
         conta.nome = novo_nome
 
-    if req.tipo is not None:
-        conta.tipo = _validar_tipo_conta(req.tipo)
+    conta.tipo = novo_tipo
 
     if req.ordem is not None:
         conta.ordem = req.ordem
@@ -5255,23 +5314,33 @@ def _saldo_anterior_mes(db: Session, mes_ref: str) -> float:
     if saldo_manual:
         return round(float(saldo_manual.valor_saldo_inicial or 0), 2)
 
+    # O saldo que passa para o mês é o SALDO FINAL do mês anterior: parte do
+    # último saldo inicial informado à mão (ex.: janeiro) e soma o movimento dos
+    # meses seguintes. Sem saldo manual anterior, parte de zero (todo o histórico).
+    base = db.query(models.SaldoMensal).filter(
+        models.SaldoMensal.mes_referencia < mes_ref
+    ).order_by(models.SaldoMensal.mes_referencia.desc()).first()
+    mes_base = base.mes_referencia if base else None
+    saldo_base = float(base.valor_saldo_inicial or 0) if base else 0.0
+
     # Regime de caixa: soma pelo mês em que o dinheiro entrou (data_pagamento),
     # não pela competência. Assim o saldo acumulado bate com os relatórios de
     # caixa mês a mês (um débito bimestral conta inteiro no mês do recebimento).
-    total_pagamentos_anteriores = _total_pagamentos_recebidos_antes_do_mes(db, mes_ref)
+    total_pagamentos = _total_pagamentos_recebidos_antes_do_mes(db, mes_ref)
+    if mes_base:
+        total_pagamentos -= _total_pagamentos_recebidos_antes_do_mes(db, mes_base)
 
-    total_outras_rendas_anteriores = db.query(sql_func.coalesce(sql_func.sum(models.OutraRenda.valor), 0)).filter(
-        models.OutraRenda.mes_referencia.isnot(None),
-        models.OutraRenda.mes_referencia < mes_ref
-    ).scalar()
-
-    total_despesas_anteriores = db.query(sql_func.coalesce(sql_func.sum(models.Despesa.valor), 0)).filter(
-        models.Despesa.mes_referencia.isnot(None),
-        models.Despesa.mes_referencia < mes_ref
-    ).scalar()
+    def _soma_por_mes(modelo):
+        q = db.query(sql_func.coalesce(sql_func.sum(modelo.valor), 0)).filter(
+            modelo.mes_referencia.isnot(None),
+            modelo.mes_referencia < mes_ref,
+        )
+        if mes_base:
+            q = q.filter(modelo.mes_referencia >= mes_base)
+        return float(q.scalar() or 0)
 
     return round(
-        float(total_pagamentos_anteriores or 0) + float(total_outras_rendas_anteriores or 0) - float(total_despesas_anteriores or 0),
+        saldo_base + total_pagamentos + _soma_por_mes(models.OutraRenda) - _soma_por_mes(models.Despesa),
         2
     )
 
@@ -9928,11 +9997,13 @@ def exportar_pagamentos_manuais(
 @app.get("/api/relatorios/pagamentos-quadro")
 def exportar_quadro_meses_pagos(
     ano: int = Query(..., ge=2000, le=2100),
+    situacao: str = Query("todos", pattern="^(todos|ativos|inativos)$"),
     db: Session = Depends(get_db),
     current_user=Depends(get_current_user)
 ):
     """Quadro do ano por competência: X = mês pago (por qualquer forma), vazio = não pago.
-    Traz os ativos e quem saiu mas tem mês pago no ano."""
+    `situacao`: ativos, inativos (qualquer situação diferente de ativo: podem ter
+    pago parte do ano antes de sair) ou todos. Inativo só entra se tem mês pago no ano."""
     pagos = defaultdict(set)
     for membro_id, mes in db.query(models.Pagamento.membro_id, models.Pagamento.mes_referencia).filter(
         models.Pagamento.status_pagamento == "pago", models.Pagamento.mes_referencia.like(f"{ano}-%")
@@ -9942,7 +10013,10 @@ def exportar_quadro_meses_pagos(
     meses = [f"{ano}-{n:02d}" for n in range(1, 13)]
     linhas = []
     for m in _ordenar_membros_por_nome(db.query(models.Membro).all()):
-        if m.status != "ativo" and not pagos.get(m.id):
+        ativo = m.status == "ativo"
+        if (situacao == "ativos" and not ativo) or (situacao == "inativos" and ativo):
+            continue
+        if not ativo and not pagos.get(m.id):
             continue
         marcas = ["X" if mes in pagos[m.id] else None for mes in meses]
         linhas.append([len(linhas) + 1, m.nome_completo, _formatar_cpf_relatorio(m.cpf), *marcas,
@@ -9952,7 +10026,8 @@ def exportar_quadro_meses_pagos(
     ws = wb.active
     ws.title = f"Meses pagos {ano}"
     _excel_titulo_relatorio(
-        ws, f"QUADRO DE MENSALIDADES PAGAS - {ano}",
+        ws, f"QUADRO DE MENSALIDADES PAGAS - {ano}"
+        + {"todos": "", "ativos": " - ATIVOS", "inativos": " - INATIVOS"}[situacao],
         "X = mensalidade do mês paga (depósito ou débito automático). Vazio = não paga.", 17)
     _excel_tabela_relatorio(
         ws, ["Ordem", "Associado", "CPF", "Jan", "Fev", "Mar", "Abr", "Mai", "Jun", "Jul", "Ago", "Set", "Out",
@@ -9970,7 +10045,8 @@ def exportar_quadro_meses_pagos(
     ws.freeze_panes = "D4"
     if linhas:
         ws.auto_filter.ref = f"A3:Q{3 + len(linhas)}"
-    return _excel_resposta(wb, f"quadro_mensalidades_pagas_{ano}.xlsx")
+    sufixo = "" if situacao == "todos" else f"_{situacao}"
+    return _excel_resposta(wb, f"quadro_mensalidades_pagas_{ano}{sufixo}.xlsx")
 
 
 @app.get("/api/relatorios/devedores")
@@ -10549,6 +10625,18 @@ def exportar_balancete(
 
     _excel_apply_borders(ws1, 3, row, 1, 4)
     ws1.freeze_panes = "A6"
+
+    # Impressão: A4 retrato em UMA página (as colunas somam mais que a largura
+    # útil do A4 e o Excel quebrava em duas).
+    ws1.page_setup.orientation = "portrait"
+    ws1.page_setup.paperSize = ws1.PAPERSIZE_A4
+    ws1.page_setup.fitToWidth = 1
+    ws1.page_setup.fitToHeight = 1
+    ws1.sheet_properties.pageSetUpPr.fitToPage = True
+    ws1.print_options.horizontalCentered = True
+    ws1.page_margins.left = ws1.page_margins.right = 0.4
+    ws1.page_margins.top = ws1.page_margins.bottom = 0.5
+    ws1.print_area = f"A1:D{row}"
 
     buf = io.BytesIO()
     wb.save(buf)

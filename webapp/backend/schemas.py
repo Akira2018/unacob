@@ -151,6 +151,9 @@ class PagamentoCreate(BaseModel):
     # Confirmação explícita de que o usuário está CORRIGINDO meses já pagos. Sem
     # ela, lançar sobre um mês pago é recusado (409).
     substituir_pagos: bool = False
+    # Outro depósito para um mês que já tem pagamento (ex.: pagou R$ 33 e depois
+    # mais R$ 2 de diferença): grava um lançamento a mais, sem apagar o anterior.
+    complemento: bool = False
 
 class PagamentoUpdate(BaseModel):
     valor_pago: Optional[float] = None
