@@ -3,7 +3,7 @@ import { useAuth } from '../context/useAuth';
 import {
   LayoutDashboard, Users, CreditCard, Receipt, TrendingUp,
   PartyPopper, FileSpreadsheet, GitMerge, Tag, Cake,
-  UserCog, BarChart3, DollarSign, LogOut, Building2, Landmark, User, BookOpenText
+  UserCog, BarChart3, DollarSign, LogOut, Building2, Landmark, User, BookOpenText, ShieldCheck
 } from 'lucide-react';
 
 const sections = [
@@ -32,6 +32,7 @@ const sections = [
       { to: '/financeiro', icon: <BarChart3 size={16} />, label: 'Balancete' },
       { to: '/conciliacao', icon: <GitMerge size={16} />, label: 'Conciliação' },
       { to: '/remessa-dabb', icon: <FileSpreadsheet size={16} />, label: 'Remessa DABB' },
+      { to: '/auditoria', icon: <ShieldCheck size={16} />, label: 'Auditoria' },
     ]
   },
   {
@@ -83,7 +84,7 @@ export default function Sidebar({ open, onNavigate }) {
             const financePaths = new Set([
               '/pagamentos', '/despesas', '/outras-rendas', '/aplicacoes-financeiras',
               '/plano-contas', '/previsao-orcamentaria', '/fluxo-caixa', '/financeiro', '/conciliacao',
-              '/remessa-dabb'
+              '/remessa-dabb', '/auditoria'
             ]);
             if (financePaths.has(item.to) && isAssistant) return false;
             return true;

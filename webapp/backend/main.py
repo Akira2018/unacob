@@ -3,6 +3,7 @@ from fastapi.responses import StreamingResponse, FileResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
+import auditoria
 import models
 import schemas
 
@@ -960,7 +961,7 @@ FINANCE_API_PREFIXES = (
 
 FINANCE_REPORT_PREFIXES = (
     "/api/relatorios/pagamentos",
-    "/api/relatorios/auditoria-pagamentos",
+    "/api/relatorios/auditoria",
     "/api/relatorios/caixa",
     "/api/relatorios/balancete",
     "/api/relatorios/livro-diario",
@@ -5309,8 +5310,10 @@ def _mes_anterior(mes_ref: str) -> str:
     return f"{ano_i}-{str(mes_i - 1).zfill(2)}"
 
 
-def _saldo_anterior_mes(db: Session, mes_ref: str) -> float:
-    saldo_manual = db.query(models.SaldoMensal).filter(models.SaldoMensal.mes_referencia == mes_ref).first()
+def _saldo_anterior_mes(db: Session, mes_ref: str, ignorar_manual: bool = False) -> float:
+    saldo_manual = None if ignorar_manual else db.query(models.SaldoMensal).filter(
+        models.SaldoMensal.mes_referencia == mes_ref
+    ).first()
     if saldo_manual:
         return round(float(saldo_manual.valor_saldo_inicial or 0), 2)
 
@@ -10174,6 +10177,70 @@ def exportar_devedores(
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename=devedores_{mes_ref}.xlsx"}
     )
+
+
+def _executar_auditoria(db: Session, periodo: str) -> list[dict]:
+    if not re.fullmatch(r"[0-9]{4}(-(0[1-9]|1[0-2]))?", periodo):
+        raise HTTPException(status_code=400, detail="Período deve ser o ano (AAAA) ou o mês (AAAA-MM)")
+    return auditoria.auditar(
+        db,
+        periodo=periodo,
+        valor_padrao=lambda mes: _get_dabb_valor_mensal_padrao_para_mes(db, mes),
+        taxa=_get_dabb_taxa_bimestral(db),
+        saldo_calculado=lambda mes: _saldo_anterior_mes(db, mes, ignorar_manual=True),
+    )
+
+
+@app.get("/api/relatorios/auditoria")
+def obter_auditoria(periodo: str, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    """Confere lançamentos e cadastros e lista os prováveis erros. Só lê, não corrige nada."""
+    return {
+        "periodo": periodo,
+        "gravidades": auditoria.GRAVIDADES,
+        "areas": auditoria.AREAS,
+        "itens": _executar_auditoria(db, periodo),
+    }
+
+
+@app.get("/api/relatorios/auditoria.xlsx")
+def exportar_auditoria(periodo: str, db: Session = Depends(get_db), current_user=Depends(get_current_user)):
+    itens = _executar_auditoria(db, periodo)
+    rotulo = f"{periodo[5:]}/{periodo[:4]}" if "-" in periodo else periodo
+    agora = datetime.now(BACKUP_TZINFO)
+    subtitulo = f"Período: {rotulo} - gerado em {agora:%d/%m/%Y %H:%M} - {len(itens)} ocorrência(s)"
+
+    contagem = defaultdict(lambda: dict.fromkeys(auditoria.GRAVIDADES, 0))
+    for i in itens:
+        contagem[(auditoria.AREAS.index(i["area"]), i["tipo"])][i["gravidade"]] += 1
+    linhas = [[auditoria.AREAS[area], tipo, *c.values(), sum(c.values())] for (area, tipo), c in sorted(contagem.items())]
+    totais = ["TOTAL", None, *(sum(linha[n] for linha in linhas) for n in range(2, 6))]
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Resumo"
+    _excel_titulo_relatorio(ws, "RELATÓRIO DE AUDITORIA", subtitulo, 6)
+    _excel_tabela_relatorio(ws, ["Área", "Ocorrência", *auditoria.GRAVIDADES.values(), "Total"], linhas, totais,
+                            [26, 50, 15, 15, 18, 10], colunas_centro=(3, 4, 5, 6))
+
+    ws = wb.create_sheet("Ocorrências")
+    cabecalhos = ["Gravidade", "Área", "Ocorrência", "Registro", "Data", "Valor",
+                  "O que foi encontrado", "O que fazer", "Conferido (visto)"]
+    _excel_titulo_relatorio(ws, "RELATÓRIO DE AUDITORIA - OCORRÊNCIAS", subtitulo, len(cabecalhos))
+    _excel_tabela_relatorio(
+        ws, cabecalhos,
+        [[auditoria.GRAVIDADES[i["gravidade"]], i["area"], i["tipo"], i["registro"], i["data"], i["valor"],
+          i["detalhe"], i["sugestao"], None] for i in itens],
+        ["TOTAL", f"{len(itens)} ocorrência(s)", *[None] * 7],
+        [16, 22, 32, 38, 12, 14, 60, 48, 18], colunas_valor=(6,), paisagem=True,
+    )
+    for linha in ws.iter_rows(min_row=4):
+        for cell in linha:
+            if cell.data_type == "f":  # descrição digitada com "=" não pode virar fórmula
+                cell.data_type = "s"
+            cell.alignment = Alignment(horizontal=cell.alignment.horizontal, vertical="top", wrap_text=True)
+    ws.freeze_panes = "A4"
+    ws.auto_filter.ref = f"A3:I{3 + len(itens)}"
+    return _excel_resposta(wb, f"relatorio_auditoria_{periodo}.xlsx")
 
 
 @app.get("/api/relatorios/auditoria-pagamentos")

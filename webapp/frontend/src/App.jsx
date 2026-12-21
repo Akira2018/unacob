@@ -22,6 +22,7 @@ const PlanoContas = lazy(() => import('./pages/PlanoContas'));
 const PrevisaoOrcamentaria = lazy(() => import('./pages/PrevisaoOrcamentaria'));
 const Etiquetas = lazy(() => import('./pages/Etiquetas'));
 const Relatorios = lazy(() => import('./pages/Relatorios'));
+const Auditoria = lazy(() => import('./pages/Auditoria'));
 const RemessaDabb = lazy(() => import('./pages/RemessaDabb'));
 const Usuarios = lazy(() => import('./pages/Usuarios'));
 const MeuCadastro = lazy(() => import('./pages/MeuCadastro'));
@@ -73,6 +74,7 @@ function ProtectedLayout() {
             <Route path="/previsao-orcamentaria" element={canAccessFinance ? <PrevisaoOrcamentaria /> : <Navigate to="/acesso-negado" replace />} />
             <Route path="/etiquetas" element={<Etiquetas />} />
             <Route path="/relatorios" element={<Relatorios />} />
+            <Route path="/auditoria" element={canAccessFinance ? <Auditoria /> : <Navigate to="/acesso-negado" replace />} />
             <Route path="/remessa-dabb" element={canAccessFinance ? <RemessaDabb /> : <Navigate to="/acesso-negado" replace />} />
             <Route path="/documentacao" element={<Documentacao />} />
             <Route path="/documentacao/api" element={<ApiInterna />} />
